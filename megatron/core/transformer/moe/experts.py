@@ -34,6 +34,7 @@ from megatron.core.tensor_parallel.layers import (
     _initialize_affine_weight_gpu,
 )
 from megatron.core.tensor_parallel.utils import divide
+from megatron.core.transformer.cuda_graphs import is_graph_capturing
 from megatron.core.transformer.mlp import MLP, MLPSubmodules, apply_swiglu_sharded_factory
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe import grouped_gemm_util as gg
@@ -510,6 +511,65 @@ class GroupedMLP(MegatronModule):
         pass
 
 
+class _TorchGroupedMMFusedMainGrad(torch.autograd.Function):
+    """Single-kernel Blackwell ``torch._grouped_mm`` with fused FP32 ``main_grad`` accumulation.
+
+    Computes contiguous ``[E, N, K]`` weight gradients directly via
+    ``torch._grouped_mm(dy.T, x, offs=gmm_offs)`` and accumulates them into DDP ``main_grad``
+    in one fused kernel, bypassing ``StackBackward0``, ``TransposeBackward0``, ``E`` separate
+    ``AccumulateGrad`` hooks, and ``O(E^2)`` per-expert ``register_grad_ready`` checks.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x,
+        gmm_offs,
+        weights,
+        main_grads,
+        forward_contig_slab,
+        ddp_owner,
+        bg_groups,
+    ):
+        w_3d_nk = torch.stack(weights, dim=0)
+        # Preserve exact tensor identity when already contiguous so selective moe_act
+        # CheckpointWithoutOutput can discard & restore x's underlying storage in place.
+        if not x.is_contiguous():
+            x = x.contiguous()
+        y = torch._grouped_mm(x, w_3d_nk.transpose(-1, -2), offs=gmm_offs)
+        ctx.save_for_backward(x, w_3d_nk, gmm_offs)
+        ctx.main_grads = main_grads
+        ctx.forward_contig_slab = forward_contig_slab
+        ctx.ddp_owner = ddp_owner
+        ctx.bg_groups = bg_groups
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, w_3d_nk, gmm_offs = ctx.saved_tensors
+        if not dy.is_contiguous():
+            dy = dy.contiguous()
+        dx = torch._grouped_mm(dy, w_3d_nk, offs=gmm_offs)
+        dw_nk = torch._grouped_mm(dy.transpose(0, 1), x, offs=gmm_offs)
+        if ctx.forward_contig_slab is not None:
+            ctx.forward_contig_slab.add_(dw_nk)
+        elif hasattr(torch, "_foreach_add_"):
+            try:
+                torch._foreach_add_(ctx.main_grads, list(dw_nk.unbind(0)))
+            except RuntimeError:
+                for mg, g in zip(ctx.main_grads, dw_nk.unbind(0)):
+                    mg.add_(g)
+        else:
+            for mg, g in zip(ctx.main_grads, dw_nk.unbind(0)):
+                mg.add_(g)
+        ddp_owner = ctx.ddp_owner
+        if ddp_owner is not None and ddp_owner.ddp_config.overlap_grad_reduce:
+            if not is_graph_capturing():
+                for bg, bg_params in ctx.bg_groups:
+                    bg.register_grads_ready_batch(bg_params, ddp_owner.force_all_reduce)
+        return dx, None, None, None, None, None, None
+
+
 class TEGroupedMLP(MegatronModule):
     """An efficient implementation of the Experts layer using TE's GroupedLinear.
 
@@ -609,6 +669,93 @@ class TEGroupedMLP(MegatronModule):
         self._use_torch_grouped_mm = os.environ.get(
             "XEP_USE_TORCH_GROUPED_MM", "0"
         ).strip().lower() in ("1", "true", "yes", "on")
+        self._gmm_fc1_cache = None
+        self._gmm_fc2_cache = None
+
+    def _resolve_torch_gmm_meta(self, linear_mod, cache_attr: str):
+        """Resolve & cache DDP ``main_grad`` and bucket-group metadata for fused grouped GEMM."""
+        weights = tuple(getattr(linear_mod, f"weight{i}") for i in range(self.num_local_experts))
+        if not weights:
+            return None
+        w0 = weights[0]
+        mg0 = getattr(w0, "main_grad", None)
+        if mg0 is None:
+            return None
+        ddp_owner = getattr(w0, "_xep_ddp_owner", None)
+        cache_key = (id(mg0), id(ddp_owner))
+        cached = getattr(self, cache_attr, None)
+        if cached is not None and cached[0] == cache_key:
+            meta = cached[1]
+        else:
+            if not all(w.requires_grad for w in weights):
+                return None
+            main_grads = [getattr(w, "main_grad", None) for w in weights]
+            if any(mg is None for mg in main_grads):
+                return None
+
+            forward_contig_slab = None
+            num_e = len(main_grads)
+            if num_e > 1 and all(mg.is_contiguous() for mg in main_grads):
+                step_bytes = mg0.numel() * mg0.element_size()
+                base_ptr = mg0.data_ptr()
+                base_stor_ptr = mg0.untyped_storage().data_ptr()
+                if all(
+                    mg.untyped_storage().data_ptr() == base_stor_ptr
+                    and mg.data_ptr() == base_ptr + i * step_bytes
+                    for i, mg in enumerate(main_grads)
+                ):
+                    forward_contig_slab = mg0.new_empty(0).set_(
+                        mg0.untyped_storage(),
+                        mg0.storage_offset(),
+                        (num_e, *mg0.shape),
+                    )
+
+            bg_groups = ()
+            if ddp_owner is not None:
+                p2bg = ddp_owner.param_to_bucket_group
+                by_bg = {}
+                order = []
+                for w in weights:
+                    bg = p2bg.get(w)
+                    if bg is None:
+                        continue
+                    bid = id(bg)
+                    if bid not in by_bg:
+                        by_bg[bid] = (bg, [])
+                        order.append(bid)
+                    by_bg[bid][1].append(w)
+                bg_groups = tuple((by_bg[bid][0], by_bg[bid][1]) for bid in order)
+
+            meta = (weights, main_grads, forward_contig_slab, ddp_owner, bg_groups)
+            setattr(self, cache_attr, (cache_key, meta))
+
+        if any(getattr(w, "zero_out_wgrad", False) for w in meta[0]):
+            return None
+        return meta
+
+    def _run_torch_grouped_mm(self, linear_mod, cache_attr: str, x: torch.Tensor, gmm_offs: torch.Tensor):
+        for _hook in linear_mod._forward_pre_hooks.values():
+            _hook(linear_mod, ())
+        if torch.is_grad_enabled() and x.requires_grad:
+            meta = self._resolve_torch_gmm_meta(linear_mod, cache_attr)
+            if meta is not None:
+                weights, main_grads, forward_contig_slab, ddp_owner, bg_groups = meta
+                return _TorchGroupedMMFusedMainGrad.apply(
+                    x,
+                    gmm_offs,
+                    weights,
+                    main_grads,
+                    forward_contig_slab,
+                    ddp_owner,
+                    bg_groups,
+                )
+        w_3d = torch.stack(
+            [getattr(linear_mod, f"weight{i}") for i in range(self.num_local_experts)],
+            dim=0,
+        ).transpose(-1, -2)
+        if not x.is_contiguous():
+            x = x.contiguous()
+        return torch._grouped_mm(x, w_3d, offs=gmm_offs)
 
     @staticmethod
     def _apply_bias(intermediate_parallel, bias_parallel, tokens_per_expert, permuted_probs):
@@ -705,13 +852,9 @@ class TEGroupedMLP(MegatronModule):
             permuted_probs = torch.ones_like(permuted_probs)
 
         if use_torch_gmm:
-            for _hook in self.linear_fc1._forward_pre_hooks.values():
-                _hook(self.linear_fc1, ())
-            w1_3d = torch.stack(
-                [getattr(self.linear_fc1, f"weight{i}") for i in range(self.num_local_experts)],
-                dim=0,
-            ).transpose(-1, -2)
-            fc1_output = torch._grouped_mm(permuted_local_hidden_states, w1_3d, offs=gmm_offs)
+            fc1_output = self._run_torch_grouped_mm(
+                self.linear_fc1, "_gmm_fc1_cache", permuted_local_hidden_states, gmm_offs
+            )
             bias_parallel = None
         else:
             with off_interface(
@@ -796,13 +939,9 @@ class TEGroupedMLP(MegatronModule):
                 bias_act_output = bias_act_func(fc1_output, bias_parallel, permuted_probs)
 
         if use_torch_gmm:
-            for _hook in self.linear_fc2._forward_pre_hooks.values():
-                _hook(self.linear_fc2, ())
-            w2_3d = torch.stack(
-                [getattr(self.linear_fc2, f"weight{i}") for i in range(self.num_local_experts)],
-                dim=0,
-            ).transpose(-1, -2)
-            output = torch._grouped_mm(bias_act_output, w2_3d, offs=gmm_offs)
+            output = self._run_torch_grouped_mm(
+                self.linear_fc2, "_gmm_fc2_cache", bias_act_output, gmm_offs
+            )
             output_bias = None
         else:
             output, output_bias = self.linear_fc2(bias_act_output, tokens_per_expert)

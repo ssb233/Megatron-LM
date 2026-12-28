@@ -327,6 +327,8 @@ class DistributedDataParallel(_BaseDataParallel):
         self.grad_accs = []
         for param in self.module.parameters():
             if param.requires_grad:
+                if param in self.param_to_bucket_group:
+                    param._xep_ddp_owner = self
                 # When delay_wgrad_compute is True and the param is marked with
                 # skip_backward_post_hook, register the backward post hook for its module
                 # instead of the param so that the wgrad accumulation and reduce will be performed

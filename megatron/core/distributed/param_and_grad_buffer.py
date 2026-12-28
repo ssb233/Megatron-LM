@@ -610,7 +610,11 @@ class _ParamAndGradBucketGroup:
             self.per_param_grad_ready_counts[param] += 1
             # If all params in bucket group have grads available, issue communication call.
             if not self.is_first_batch:
-                if self.per_param_grad_ready_counts == self.golden_per_param_grad_ready_counts:
+                if (
+                    len(self.per_param_grad_ready_counts)
+                    == len(self.golden_per_param_grad_ready_counts)
+                    and self.per_param_grad_ready_counts == self.golden_per_param_grad_ready_counts
+                ):
                     assert len(self.per_param_grad_ready_counts) == len(self.params)
                     self.start_grad_sync(force_all_reduce=force_all_reduce)
                     for tracker in self.xep_layer_trackers:
@@ -620,6 +624,35 @@ class _ParamAndGradBucketGroup:
                     for tracker in self.xep_layer_trackers:
                         if not getattr(tracker, "launched_this_step", False):
                             tracker.maybe_launch(self)
+
+    def register_grads_ready_batch(
+        self, params: List[torch.nn.Parameter], force_all_reduce: Optional[bool] = False
+    ):
+        """Batch variant of ``register_grad_ready`` for fused multi-expert backward.
+
+        Updates ready counts for all ``params`` belonging to one grouped linear before
+        performing a single bucket-completion / XEP-layer-overlap check, avoiding O(E^2)
+        per-expert Python dict comparisons.
+        """
+        assert (
+            self.ddp_config.overlap_grad_reduce
+        ), "register_grads_ready_batch() should only be called when overlap_grad_reduce is True"
+        if not self.is_last_microbatch:
+            return
+        counts = self.per_param_grad_ready_counts
+        for param in params:
+            assert param in self.param_to_bucket, "Param is not in the bucket group"
+            counts[param] = counts.get(param, 0) + 1
+        if not self.is_first_batch:
+            if (
+                len(counts) == len(self.golden_per_param_grad_ready_counts)
+                and counts == self.golden_per_param_grad_ready_counts
+            ):
+                assert len(counts) == len(self.params)
+                self.start_grad_sync(force_all_reduce=force_all_reduce)
+            for tracker in self.xep_layer_trackers:
+                if not getattr(tracker, "launched_this_step", False):
+                    tracker.maybe_launch(self)
 
 
 class _ParamAndGradBuffer:
