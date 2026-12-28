@@ -1957,15 +1957,15 @@ def _add_rl_args(parser):
                        help='Offload KV cache to CPU during training to save GPU memory')
     group.add_argument('--rl-remove-kv-cache-during-training', action=argparse.BooleanOptionalAction, default=False,
                        help='Remove KV cache during training to save GPU memory')
-    group.add_argument('--rl-reset-cuda-graphs', action=argparse.BooleanOptionalAction, type=bool, default=False,
+    group.add_argument('--rl-reset-cuda-graphs', action=argparse.BooleanOptionalAction, default=False,
                        help='Reset CUDA graphs between inference/training to save GPU memory')
     group.add_argument('--rl-partial-rollouts', action=argparse.BooleanOptionalAction, default=False,
                        help='If set, use partial rollouts.')
-    group.add_argument('--rl-inference-logprobs-is-correction', action=argparse.BooleanOptionalAction, type=bool, default=False,
+    group.add_argument('--rl-inference-logprobs-is-correction', action=argparse.BooleanOptionalAction, default=False,
                        help='If set, use inference logprobs in importance sampling correction of the loss.')
     group.add_argument('--rl-importance-sampling-truncation-coef', type=float, default=None,
                        help="If --inference-logprobs-is-correction is on and this coefficient is set, apply truncation for the IS correction at GRPO loss.")
-    group.add_argument('--rl-use-sequence-packing', action=argparse.BooleanOptionalAction, type=bool, default=False,
+    group.add_argument('--rl-use-sequence-packing', action=argparse.BooleanOptionalAction, default=False,
                        help='Enable sequence packing')
     group.add_argument('--rl-sequence-packing-max-sequences-per-bin', type=int, default=50,
                        help='Maximum number of sequences that can be packed into a single bin. ')
@@ -1974,7 +1974,7 @@ def _add_rl_args(parser):
                        help='Algorithm for distributing packed bins across ranks. '
                             'fifo: first-in-first-out sequential distribution, '
                             'round-robin: distribute bins cyclically across ranks for better load balancing')
-    group.add_argument('--rl-training-cuda-graphs', action=argparse.BooleanOptionalAction, type=bool,
+    group.add_argument('--rl-training-cuda-graphs', action=argparse.BooleanOptionalAction,
                        default=False,
                        help='If set, do not call `delete_cuda_graphs` or `toggle_cuda_graphs` when the inference engine is suspended.')
     group.add_argument('--rl-inference-tensor-model-parallel-size', type=int, default=None,
@@ -2034,7 +2034,7 @@ def _add_rl_args(parser):
 
     group.add_argument('--rl-parallel-generation-tasks', type=int, default=512,
                         help='Number of parallel generation tasks for RL inference.')
-    group.add_argument('--rl-skip-bos-token', action=argparse.BooleanOptionalAction, type=bool, default=False,
+    group.add_argument('--rl-skip-bos-token', action=argparse.BooleanOptionalAction, default=False,
                         help='Skip BOS token at the beginning of the sequences. Default is False.')
     return parser
 

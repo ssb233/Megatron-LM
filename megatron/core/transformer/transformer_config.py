@@ -777,6 +777,12 @@ class TransformerConfig(ModelParallelConfig):
     xep_profile_routing: bool = False
     """Record per-layer XEP MaxVio and cross-group traffic statistics."""
 
+    xep_profile_breakdown: bool = False
+    """Enable 6-part XEPStepProfiler timing breakdown."""
+
+    xep_nvtx: bool = False
+    """Emit NVTX ranges around XEP control plane and profiler stages."""
+
     ##################
     # Context Parallel
     ##################
