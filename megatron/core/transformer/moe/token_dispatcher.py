@@ -1117,6 +1117,7 @@ class _DeepepManager(_DispatchManager):
         router_topk: int,
         num_experts: int,
         config: TransformerConfig,
+        xep_ctx=None,
     ):
         """
         Initialize the DeepEP dispatcher.
@@ -1128,13 +1129,18 @@ class _DeepepManager(_DispatchManager):
             router_topk (int): The number of experts for each token to select.
             num_experts (int): The total number of experts in the group.
             config (TransformerConfig): The configuration for the transformer model.
+            xep_ctx (Optional[MegatronXEPLayerContext]): Optional XEP runtime context.
         """
         self.group = group
         self.num_local_experts = num_local_experts
         self.config = config
+        self.xep_ctx = xep_ctx
 
         self.router_topk = router_topk
         self.num_experts = num_experts
+        self.num_physical_experts = (
+            xep_ctx.plan.num_physical_experts if xep_ctx is not None else num_experts
+        )
         self.router_dtype = config.moe_router_dtype
         self.capacity_factor = config.moe_expert_capacity_factor
         self.permute_fusion = config.moe_permute_fusion
@@ -1177,17 +1183,46 @@ class _DeepepManager(_DispatchManager):
                     "DeepEP only supports float32 probs, please set --moe-router-dtype=fp32"
                 )
             self.token_probs = self.token_probs.float()  # downcast or upcast
-        hidden_states, dispatched_indices, dispatched_probs, num_tokens_per_expert, handle = (
-            fused_dispatch(
-                hidden_states,
+        dispatch_indices = self.token_indices
+        dispatch_num_experts = self.num_experts
+        if self.xep_ctx is not None:
+            ep_group = self.xep_ctx.ep_group if self.xep_ctx.ep_group is not None else self.group
+            deepep_buffer = None
+            if self.xep_ctx.config.notify_dispatch_fusion:
+                from megatron.core.transformer.moe.fused_a2a import get_buffer, get_hidden_bytes
+
+                deepep_buffer = get_buffer(self.group, get_hidden_bytes(hidden_states))
+            plan_res = self.xep_ctx.planner.plan_and_remap(
                 self.token_indices,
-                self.token_probs,
-                self.num_experts,
-                self.group,
-                async_finish=async_finish,
-                allocate_on_comm_stream=allocate_on_comm_stream,
+                ep_group=ep_group,
+                deepep_buffer=deepep_buffer,
             )
-        )
+            dispatch_indices = plan_res.phys_topk_ids
+            dispatch_num_experts = self.num_physical_experts
+        if self.xep_ctx is not None and self.xep_ctx.config.hierarchical_comm:
+            from xep.megatron_adapter import hierarchical_dispatch_with_autograd
+
+            hidden_states, dispatched_indices, dispatched_probs, num_tokens_per_expert, handle = (
+                hierarchical_dispatch_with_autograd(
+                    hidden_states,
+                    dispatch_indices,
+                    self.token_probs,
+                    self.xep_ctx,
+                    async_finish=async_finish,
+                )
+            )
+        else:
+            hidden_states, dispatched_indices, dispatched_probs, num_tokens_per_expert, handle = (
+                fused_dispatch(
+                    hidden_states,
+                    dispatch_indices,
+                    self.token_probs,
+                    dispatch_num_experts,
+                    self.group,
+                    async_finish=async_finish,
+                    allocate_on_comm_stream=allocate_on_comm_stream,
+                )
+            )
         self.handle = handle
         self.tokens_per_expert = num_tokens_per_expert
         self.dispatched_indices = dispatched_indices
@@ -1237,13 +1272,22 @@ class _DeepepManager(_DispatchManager):
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
     ) -> torch.Tensor:
-        hidden_states, _ = fused_combine(
-            hidden_states,
-            self.group,
-            self.handle,
-            async_finish=async_finish,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-        )
+        if self.xep_ctx is not None and self.xep_ctx.config.hierarchical_comm:
+            from xep.megatron_adapter import hierarchical_combine_with_autograd
+
+            hidden_states, _ = hierarchical_combine_with_autograd(
+                hidden_states,
+                self.handle,
+                self.xep_ctx,
+            )
+        else:
+            hidden_states, _ = fused_combine(
+                hidden_states,
+                self.group,
+                self.handle,
+                async_finish=async_finish,
+                allocate_on_comm_stream=allocate_on_comm_stream,
+            )
         # Release the handle after combine operation
         self.handle = None
         return hidden_states
@@ -1329,6 +1373,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         local_expert_indices: List[int],
         config: TransformerConfig,
         pg_collection: Optional[ProcessGroupCollection] = None,
+        xep_ctx=None,
     ):
         """
         Initialize the Flex token dispatcher.
@@ -1338,12 +1383,17 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
             local_expert_indices (List[int]): Indices of local experts on the current device.
             config (TransformerConfig): Configuration for the transformer model.
             pg_collection (ProcessGroupCollection, optional): Process groups for MoE operations.
+            xep_ctx (Optional[MegatronXEPLayerContext]): Optional XEP runtime context.
         """
         super().__init__(config=config, pg_collection=pg_collection)
 
         self.num_local_experts = num_local_experts
         self.local_expert_indices = local_expert_indices
+        self.xep_ctx = xep_ctx
+        self._xep_enabled = xep_ctx is not None
         assert self.tp_size * self.ep_size > 1, "Flex token dispatcher requires TPxEP > 1"
+        if self._xep_enabled:
+            assert self.tp_size == 1, "XEP requires expert_tensor_parallel_size == 1"
         if self.config.moe_flex_dispatcher_backend == "deepep":
             self._comm_manager = _DeepepManager(
                 group=self.tp_ep_group,
@@ -1351,6 +1401,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
                 router_topk=self.tp_size * self.config.moe_router_topk,
                 num_experts=self.tp_size * self.config.num_moe_experts,
                 config=self.config,
+                xep_ctx=self.xep_ctx,
             )
             self.cudagraph_attrs = ['_comm_manager.token_probs', '_comm_manager.token_indices']
         elif self.config.moe_flex_dispatcher_backend == "hybridep":
@@ -1386,6 +1437,10 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         receive the same tokens.
         """
         num_local_tokens = routing_map.shape[0]
+        if self._xep_enabled:
+            # Logical routing width E differs from physical ep_size * num_local_experts (P=2E or (1+rho)E).
+            # Keep logical width E through setup_metadata; remap logical->physical happens inside dispatch().
+            return routing_map.contiguous(), probs.contiguous()
         world_size = self.tp_size * self.ep_size
         # Organize routing map and probs to [num_local_tokens, world_size, num_local_experts]
         routing_map = (

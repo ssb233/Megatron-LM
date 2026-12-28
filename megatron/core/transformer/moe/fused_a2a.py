@@ -16,6 +16,18 @@ except ImportError:
 import torch
 
 _buffer = None
+_buffers_by_group = {}
+
+
+def _get_group_cache_key(group):
+    if torch.distributed.is_initialized() and hasattr(
+        torch.distributed, "get_process_group_ranks"
+    ):
+        try:
+            return tuple(torch.distributed.get_process_group_ranks(group))
+        except (TypeError, RuntimeError, ValueError):
+            pass
+    return id(group)
 
 
 def get_hidden_bytes(x: torch.Tensor) -> int:
@@ -56,14 +68,18 @@ def get_buffer(group: torch.distributed.ProcessGroup, hidden_bytes: int):
 
     # Allocate buffer if not existed or not enough buffer
     # NOTES: the adaptive routing configuration of the network **must be off**
+    group_key = _get_group_cache_key(group)
+    buf = _buffers_by_group.get(group_key)
     if (
-        _buffer is None
-        or _buffer.group != group
-        or _buffer.num_nvl_bytes < num_nvl_bytes
-        or _buffer.num_rdma_bytes < num_rdma_bytes
+        buf is None
+        or (isinstance(group_key, int) and buf.group != group)
+        or buf.num_nvl_bytes < num_nvl_bytes
+        or buf.num_rdma_bytes < num_rdma_bytes
     ):
-        _buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes)
-    return _buffer
+        buf = Buffer(group, num_nvl_bytes, num_rdma_bytes)
+        _buffers_by_group[group_key] = buf
+    _buffer = buf
+    return buf
 
 
 class FusedDispatch(torch.autograd.Function):

@@ -1713,6 +1713,17 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     # when freezing sub-models we may have a mixture of successful and unsucessful ranks,
     # so we must gather across mp ranks
     update_successful = logical_and_across_model_parallel_group(update_successful)
+    if (
+        update_successful
+        and getattr(args, "enable_xep", False)
+        and getattr(args, "xep_pairwise_zero1", False)
+    ):
+        from xep.megatron_adapter import broadcast_model_updated_weights_zero1
+
+        broadcast_model_updated_weights_zero1(
+            model,
+            sync_param_gather=getattr(args, "overlap_param_gather", False),
+        )
     # grad_norm and num_zeros_in_grad will be None on ranks without trainable params,
     # so we must gather across mp ranks
     grad_norm = reduce_max_stat_across_model_parallel_group(grad_norm)

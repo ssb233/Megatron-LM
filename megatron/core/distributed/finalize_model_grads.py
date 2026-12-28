@@ -439,8 +439,16 @@ def finalize_model_grads(
     # All-reduce / reduce-scatter across DP replicas.
     if config.timers is not None:
         config.timers('all-grads-sync', log_level=1).start(barrier=config.barrier_with_L1_time)
+    if getattr(config, 'enable_xep', False):
+        from xep.megatron_adapter import sync_model_expert_grads
+
+        sync_model_expert_grads(model, before_ddp_finish=True)
     for model_chunk in model:
         model_chunk.finish_grad_sync(force_all_reduce=force_all_reduce)
+    if getattr(config, 'enable_xep', False):
+        from xep.megatron_adapter import sync_model_expert_grads
+
+        sync_model_expert_grads(model, before_ddp_finish=False)
     if config.timers is not None:
         config.timers('all-grads-sync').stop()
 

@@ -727,6 +727,57 @@ class TransformerConfig(ModelParallelConfig):
     16 SMs can generally achieve good bandwidth."""
 
     ##################
+    # XEP (Cross-EP / B2-split)
+    ##################
+    enable_xep: bool = False
+    """Enable XEP static expander replication + online fractional token flow."""
+
+    xep_topology: str = "bipartite_stride"
+    """Static replica graph topology for XEP."""
+
+    xep_degree: Optional[int] = None
+    """Cross-group degree cap d for bounded_degree / rail_aligned topologies."""
+
+    xep_gpus_per_node: int = 8
+    """GPUs per node for rail_aligned placement and hierarchical dispatch."""
+
+    xep_shadow_ratio: float = 1.0
+    """Extra replica budget rho in [0, 1] for partial_shadow topology."""
+
+    xep_layer_adaptive: bool = False
+    """Allocate per-layer shadow budgets following the empirical U-curve."""
+
+    xep_wf_sweeps: int = 5
+    """Number of Water-Filling sweeps per MoE layer."""
+
+    xep_wf_direct_sweeps: int = 1
+    """Initial direct-only Water-Filling sweeps."""
+
+    xep_min_chunk: int = 0
+    """Power-of-2 chunk alignment for Grouped GEMM efficiency (0, 64, 256)."""
+
+    xep_vio_guard: float = 0.0
+    """Roofline guard MaxVio threshold (skip balancing when below)."""
+
+    xep_remap_mode: str = "warp_agg"
+    """Token-ID remap kernel: 'warp_agg' (exact) or 'zero_atomic' (hash)."""
+
+    xep_pairwise_zero1: bool = False
+    """Enable odd/even slot Pairwise ZeRO-1 (1x Adam state, 0.5x wgrad comm)."""
+
+    xep_grad_sync_overlap: bool = False
+    """Overlap pairwise wgrad sync with backward hooks."""
+
+    xep_hierarchical_comm: bool = False
+    """Enable dual-stream intragroup NVLink + intergroup RDMA dispatch."""
+
+    xep_notify_dispatch_fusion: bool = False
+    """Piggyback local_c[E] metadata inside DeepEP notify_dispatch."""
+
+    xep_profile_routing: bool = False
+    """Record per-layer XEP MaxVio and cross-group traffic statistics."""
+
+    ##################
     # Context Parallel
     ##################
     cp_comm_type: Optional[Union[str, List[str]]] = None

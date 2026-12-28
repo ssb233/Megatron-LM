@@ -82,6 +82,14 @@ def add_megatron_arguments(parser: argparse.ArgumentParser):
     parser = _add_kitchen_quantization_arguments(parser)
     parser = _add_sft_args(parser)
 
+    # XEP (Cross-EP / B2-split) plugin arguments (optional)
+    try:
+        from xep.config import add_xep_args
+
+        parser = add_xep_args(parser)
+    except ImportError:
+        pass
+
     return parser
 
 def parse_args(extra_args_provider=None, ignore_unknown_args=False):
@@ -1024,8 +1032,45 @@ def validate_args(args, defaults={}):
     # Expert parallelism check
     if args.expert_model_parallel_size  > 1:
         assert args.num_experts is not None, "num_experts must be non None to use expert model parallelism"
-        assert args.num_experts % args.expert_model_parallel_size == 0, \
-            "Number of experts should be a multiple of expert model parallel_size."
+        if getattr(args, 'enable_xep', False):
+            assert args.expert_model_parallel_size % 2 == 0, \
+                "XEP requires an even expert_model_parallel_size >= 2."
+            xep_topo = getattr(args, 'xep_topology', 'bipartite_stride')
+            divisor = args.expert_model_parallel_size if xep_topo == 'partial_shadow' else (args.expert_model_parallel_size // 2)
+            assert args.num_experts % divisor == 0, \
+                f"XEP topology '{xep_topo}' requires num_experts ({args.num_experts}) divisible by {divisor}."
+            assert args.moe_token_dispatcher_type == 'flex' and args.moe_flex_dispatcher_backend == 'deepep', \
+                "XEP Stage 2 MVP requires --moe-token-dispatcher-type=flex --moe-flex-dispatcher-backend=deepep."
+            assert args.expert_tensor_parallel_size == 1, \
+                "XEP requires --expert-tensor-parallel-size=1."
+            if getattr(args, 'xep_pairwise_zero1', False):
+                assert args.num_experts >= args.expert_model_parallel_size, \
+                    "--xep-pairwise-zero1 requires num_experts >= expert_model_parallel_size " \
+                    "so every EP rank owns at least one primary expert."
+                if getattr(args, 'overlap_param_gather', False) and getattr(
+                    args, 'overlap_param_gather_with_optimizer_step', False
+                ):
+                    warn_rank_0(
+                        '--xep-pairwise-zero1 with --overlap-param-gather-with-optimizer-step will '
+                        'force-sync pending expert param gathers before post-step weight push.'
+                    )
+                if getattr(args, 'reuse_grad_buf_for_mxfp8_param_ag', False):
+                    assert not getattr(args, 'overlap_param_gather', False), \
+                        '--xep-pairwise-zero1 does not support --reuse-grad-buf-for-mxfp8-param-ag ' \
+                        'with --overlap-param-gather.'
+            if getattr(args, 'xep_grad_sync_overlap', False) and not getattr(args, 'overlap_grad_reduce', False):
+                warn_rank_0(
+                    '--xep-grad-sync-overlap requires --overlap-grad-reduce for backward hook overlap; '
+                    'falling back to synchronous expert grad sync in finalize_model_grads.'
+                )
+            if getattr(args, 'xep_hierarchical_comm', False):
+                assert getattr(args, 'xep_gpus_per_node', 8) == 8, \
+                    "--xep-hierarchical-comm requires --xep-gpus-per-node=8."
+                assert args.expert_model_parallel_size > 8 and args.expert_model_parallel_size % 8 == 0, \
+                    "--xep-hierarchical-comm requires expert_model_parallel_size > 8 and divisible by 8."
+        else:
+            assert args.num_experts % args.expert_model_parallel_size == 0, \
+                "Number of experts should be a multiple of expert model parallel_size."
 
     # MoE router check
     if isinstance(args.moe_router_load_balancing_type, list) and len(args.moe_router_load_balancing_type) == 1:

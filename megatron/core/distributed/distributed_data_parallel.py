@@ -301,6 +301,13 @@ class DistributedDataParallel(_BaseDataParallel):
             )
         )
 
+        if getattr(self.config, "enable_xep", False) and getattr(
+            self.config, "xep_grad_sync_overlap", False
+        ):
+            from xep.megatron_adapter import register_ddp_xep_overlap_hooks
+
+            register_ddp_xep_overlap_hooks(self)
+
         # Delete references to weight_tensor if they exist since we don't want two parameter copies
         # if we re-mapped parameters (which happens when we use the distributed optimizer).
         # This is a temporary workaround around a TE bug that is fixed with

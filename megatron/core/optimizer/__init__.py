@@ -226,6 +226,15 @@ def _get_param_groups(
         }
         param_groups.append(param_group)
 
+    if any(
+        getattr(p, "_xep_is_shadow", False)
+        for pg in param_groups
+        for p in pg["params"]
+    ):
+        from xep.megatron_adapter import filter_xep_optimizer_params
+
+        param_groups = filter_xep_optimizer_params(param_groups)
+
     return param_groups
 
 

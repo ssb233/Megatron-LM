@@ -110,6 +110,13 @@ class _ParamAndGradBucket:
             offset += param.numel()
 
 
+class _CompletedHandle:
+    """Lightweight completed handle for size-1 DDP groups handled via XEP async P2P."""
+
+    def wait(self):
+        return None
+
+
 class _ParamAndGradBucketGroup:
     """
     Put multiple buckets into a group so that their communications can be aggregated together.
@@ -197,6 +204,12 @@ class _ParamAndGradBucketGroup:
         self.cached_param_buffer_shard_list = [None] * len(self.buckets)
         self.cached_grad_buffer_shard_list = [None] * len(self.buckets)
 
+        # XEP Stage 3 backward layer-by-layer async grad sync overlap state.
+        self.xep_layer_trackers = []
+        self._xep_scaled_params_by_bucket: Dict[int, set] = {}
+        self._xep_wait_callbacks = []
+        self._xep_grad_sync_started = False
+
     def reset(self):
         """
         Reset metadata in bucket group in preparation for the next iteration of training.
@@ -208,6 +221,14 @@ class _ParamAndGradBucketGroup:
             self.is_first_batch = False
         self.per_param_grad_ready_counts = {}
         self.is_last_microbatch = True
+        for tracker in self.xep_layer_trackers:
+            if hasattr(tracker, "reset"):
+                tracker.reset()
+            else:
+                tracker.launched_this_step = False
+        self._xep_scaled_params_by_bucket.clear()
+        self._xep_wait_callbacks.clear()
+        self._xep_grad_sync_started = False
 
     def check_grads(self, check_for_nan_or_inf, check_for_large):
         """
@@ -379,6 +400,10 @@ class _ParamAndGradBucketGroup:
             self.grad_reduce_handle is None
         ), "Should not have multiple communication calls outstanding at once"
 
+        for tracker in self.xep_layer_trackers:
+            if getattr(tracker, "launched_this_step", False):
+                tracker.wait_async_sync_if_launched()
+
         if self.ddp_config.check_for_nan_in_grad or self.ddp_config.check_for_large_grads:
             self.check_grads(
                 check_for_nan_or_inf=self.ddp_config.check_for_nan_in_grad,
@@ -389,7 +414,17 @@ class _ParamAndGradBucketGroup:
         # an average or sum in the data-parallel collective.
         for bucket in self.buckets:
             if bucket.gradient_scaling_factor != 1.0:
-                bucket.grad_data *= bucket.gradient_scaling_factor
+                scaled_set = self._xep_scaled_params_by_bucket.get(id(bucket))
+                if not scaled_set:
+                    bucket.grad_data *= bucket.gradient_scaling_factor
+                else:
+                    for param in bucket.params_list:
+                        if param not in scaled_set:
+                            g = getattr(param, "main_grad", None)
+                            if g is None:
+                                g = getattr(param, "grad", None)
+                            if g is not None:
+                                g.mul_(bucket.gradient_scaling_factor)
 
         # Decide reduce_op.
         reduce_op = torch.distributed.ReduceOp.SUM
@@ -427,6 +462,16 @@ class _ParamAndGradBucketGroup:
             communication_group = self.intra_distributed_optimizer_instance_group
         else:
             communication_group = self.data_parallel_group
+
+        self._xep_grad_sync_started = True
+
+        if (
+            self.xep_layer_trackers
+            and communication_group.size() == 1
+            and self.ddp_config.num_distributed_optimizer_instances == 1
+        ):
+            self.grad_reduce_handle = _CompletedHandle() if async_op else None
+            return
 
         # Coalesce communication kernels across buckets in the bucket group.
         grad_reduce_handle = None
@@ -517,6 +562,9 @@ class _ParamAndGradBucketGroup:
         # If overlap_grad_reduce is False, start (and finish) synchronous communication call here.
         if not self.ddp_config.overlap_grad_reduce:
             self.start_grad_sync(force_all_reduce=force_all_reduce)
+            self._xep_scaled_params_by_bucket.clear()
+            self._xep_wait_callbacks.clear()
+            self._xep_grad_sync_started = False
             return
         # If first batch, start asynchronous communication here. register_grad_ready() launches
         # asynchronous communication only once self.golden_per_param_grad_ready_counts is
@@ -527,6 +575,9 @@ class _ParamAndGradBucketGroup:
         # communications on a separate communication stream.
         if self.ddp_config.num_distributed_optimizer_instances > 1:
             torch.cuda.default_stream().wait_stream(self.communication_stream)
+            self._xep_scaled_params_by_bucket.clear()
+            self._xep_wait_callbacks.clear()
+            self._xep_grad_sync_started = False
             return
         assert self.grad_reduce_handle is not None, (
             f"Communication call has not been issued for this bucket "
@@ -535,6 +586,9 @@ class _ParamAndGradBucketGroup:
         )
         self.grad_reduce_handle.wait()
         self.grad_reduce_handle = None
+        self._xep_scaled_params_by_bucket.clear()
+        self._xep_wait_callbacks.clear()
+        self._xep_grad_sync_started = False
 
     def register_grad_ready(
         self, param: torch.nn.Parameter, force_all_reduce: Optional[bool] = False
@@ -559,6 +613,13 @@ class _ParamAndGradBucketGroup:
                 if self.per_param_grad_ready_counts == self.golden_per_param_grad_ready_counts:
                     assert len(self.per_param_grad_ready_counts) == len(self.params)
                     self.start_grad_sync(force_all_reduce=force_all_reduce)
+                    for tracker in self.xep_layer_trackers:
+                        if not getattr(tracker, "launched_this_step", False):
+                            tracker.maybe_launch(self)
+                else:
+                    for tracker in self.xep_layer_trackers:
+                        if not getattr(tracker, "launched_this_step", False):
+                            tracker.maybe_launch(self)
 
 
 class _ParamAndGradBuffer:

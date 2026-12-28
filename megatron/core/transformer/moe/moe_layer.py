@@ -98,8 +98,31 @@ class BaseMoELayer(MegatronModule, ABC):
         ep_rank = utils.get_pg_rank(self.ep_group)
         assert ep_size > 0, "Expected non-negative expert parallel size"
 
-        assert self.config.num_moe_experts % ep_size == 0
-        self.num_local_experts = self.config.num_moe_experts // ep_size
+        self.xep_ctx = None
+        if getattr(self.config, "enable_xep", False):
+            from xep.megatron_adapter import build_layer_xep_context
+
+            expt_dp_group = getattr(pg_collection, "expt_dp", None)
+            if expt_dp_group is None:
+                expt_dp_group = parallel_state.get_expert_data_parallel_group(
+                    check_initialized=False
+                )
+            edp_size = utils.get_pg_size(expt_dp_group) if expt_dp_group is not None else 1
+            self.xep_ctx = build_layer_xep_context(
+                self.config,
+                self.ep_group,
+                ep_rank=ep_rank,
+                ep_size=ep_size,
+                edp_size=edp_size,
+                layer_number=layer_number,
+            )
+            self.num_local_experts = self.xep_ctx.plan.local_num_experts
+            num_physical_experts = self.xep_ctx.plan.num_physical_experts
+        else:
+            assert self.config.num_moe_experts % ep_size == 0
+            self.num_local_experts = self.config.num_moe_experts // ep_size
+            num_physical_experts = self.config.num_moe_experts
+
         local_expert_indices_offset = ep_rank * self.num_local_experts
 
         self.use_shared_expert = self.config.moe_shared_expert_intermediate_size is not None
@@ -108,7 +131,7 @@ class BaseMoELayer(MegatronModule, ABC):
         self.local_expert_indices = [
             local_expert_indices_offset + i for i in range(self.num_local_experts)
         ]
-        assert all(map(lambda x: x < self.config.num_moe_experts, self.local_expert_indices))
+        assert all(map(lambda x: x < num_physical_experts, self.local_expert_indices))
         self.router: RouterInterface = None
         self.experts = None
         self.shared_experts = None
@@ -213,6 +236,7 @@ class MoELayer(BaseMoELayer):
                 self.local_expert_indices,
                 config=self.config,
                 pg_collection=pg_collection,
+                xep_ctx=self.xep_ctx,
             )
         else:
             raise ValueError(
@@ -226,6 +250,10 @@ class MoELayer(BaseMoELayer):
             self.config,
             pg_collection=pg_collection,
         )
+        if self.xep_ctx is not None:
+            from xep.megatron_adapter import setup_experts_after_build
+
+            setup_experts_after_build(self.experts, self.xep_ctx)
 
         # Initialize shared experts
         if self.use_shared_expert:

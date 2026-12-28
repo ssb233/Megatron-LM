@@ -144,6 +144,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         # Param range map.
         param_range_map = {}
         for param, param_world_indexes in param_world_index_map.items():
+            if getattr(param, "_xep_is_shadow", False) and getattr(
+                param, "_xep_zero1_exclude", False
+            ):
+                continue
 
             # Param range.
             param_world_start, param_world_end, _ = param_world_indexes
