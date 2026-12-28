@@ -1273,6 +1273,12 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
     # After TE2.x: Below function is an empty function and does nothing.
     correct_amax_history_if_needed(model)
 
+    hf_ckpt_dir = os.environ.get("XEP_HF_CKPT_DIR", "").strip()
+    if hf_ckpt_dir:
+        from xep.hf_loader import load_hf_safetensors_into_megatron
+
+        load_hf_safetensors_into_megatron(model, hf_ckpt_dir)
+
     if wrap_with_ddp:
         if args.use_torch_fsdp2:
             assert HAVE_FSDP2, "Torch FSDP2 requires torch>=2.4.0"
