@@ -416,10 +416,23 @@ class MoELayer(BaseMoELayer):
         # MoE forward: route -> dispatch -> compute -> combine
         def custom_forward(hidden_states, intermediate_tensors=None, padding_mask=None):
             try:
+                from xep.monitor import get_active_profiler as _get_xep_profiler
+                prof = _get_xep_profiler()
+            except ImportError:
+                prof = None
+
+            try:
                 if "route" in self.fwd_execution_map:
                     shared_expert_output = self.shared_experts_compute(hidden_states)
-                    probs, routing_map = self.route(hidden_states, padding_mask)
-                    hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
+                    if prof is not None:
+                        with prof.sub_region("moe_router_preprocess", category=None):
+                            probs, routing_map = self.route(hidden_states, padding_mask)
+                            hidden_states, probs = self.preprocess(
+                                hidden_states, probs, routing_map
+                            )
+                    else:
+                        probs, routing_map = self.route(hidden_states, padding_mask)
+                        hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
 
                     if intermediate_tensors is not None:
                         return hidden_states, probs, shared_expert_output
@@ -437,7 +450,17 @@ class MoELayer(BaseMoELayer):
                     hidden_states, probs = intermediate_tensors
 
                 dispatched_input, probs = self.dispatch(hidden_states, probs)
-                output, mlp_bias = self.routed_experts_compute(dispatched_input, probs)
+                if prof is not None:
+                    dispatched_input = prof.mark_bwd_end(
+                        dispatched_input, "moe_experts_bwd", category="moe_grouped_gemm"
+                    )
+                    with prof.sub_region("moe_experts_fwd", category="moe_grouped_gemm"):
+                        output, mlp_bias = self.routed_experts_compute(dispatched_input, probs)
+                    output = prof.mark_bwd_start(
+                        output, "moe_experts_bwd", category="moe_grouped_gemm"
+                    )
+                else:
+                    output, mlp_bias = self.routed_experts_compute(dispatched_input, probs)
                 assert (
                     mlp_bias is None
                 ), f"mlp_bias is not supported for {type(self.token_dispatcher)}"
@@ -450,7 +473,11 @@ class MoELayer(BaseMoELayer):
                 if intermediate_tensors is not None:
                     output, shared_expert_output = intermediate_tensors
 
-                output = self.postprocess(output, shared_expert_output)
+                if prof is not None:
+                    with prof.sub_region("moe_postprocess", category=None):
+                        output = self.postprocess(output, shared_expert_output)
+                else:
+                    output = self.postprocess(output, shared_expert_output)
 
                 if intermediate_tensors is not None:
                     return output

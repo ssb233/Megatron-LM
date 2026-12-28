@@ -13,7 +13,14 @@ try:
 except ImportError:
     HAVE_DEEP_EP = False
 
+from contextlib import nullcontext
 import torch
+
+try:
+    from xep.monitor import get_active_profiler as _get_xep_profiler
+except ImportError:
+    def _get_xep_profiler():
+        return None
 
 _buffer = None
 _buffers_by_group = {}
@@ -97,51 +104,58 @@ class FusedDispatch(torch.autograd.Function):
         allocate_on_comm_stream=False,
     ):
         """Forward pass of fused dispatch."""
-        previous_event = None
-        if async_finish:
-            previous_event = EventOverlap(EventHandle())
-        # Calculate layout before actual dispatch
-        buffer = get_buffer(group, get_hidden_bytes(x))
-        (
-            num_tokens_per_rank,
-            num_tokens_per_rdma_rank,
-            num_tokens_per_expert,
-            is_token_in_rank,
-            event,
-        ) = buffer.get_dispatch_layout(
-            token_indices,
-            num_experts,
-            previous_event=previous_event,
-            async_finish=async_finish,
-            allocate_on_comm_stream=allocate_on_comm_stream,
+        prof = _get_xep_profiler()
+        prof_ctx = (
+            prof.sub_region("deepep_dispatch_fwd", category="deepep_comm")
+            if prof is not None
+            else nullcontext()
         )
+        with prof_ctx:
+            previous_event = None
+            if async_finish:
+                previous_event = EventOverlap(EventHandle())
+            # Calculate layout before actual dispatch
+            buffer = get_buffer(group, get_hidden_bytes(x))
+            (
+                num_tokens_per_rank,
+                num_tokens_per_rdma_rank,
+                num_tokens_per_expert,
+                is_token_in_rank,
+                event,
+            ) = buffer.get_dispatch_layout(
+                token_indices,
+                num_experts,
+                previous_event=previous_event,
+                async_finish=async_finish,
+                allocate_on_comm_stream=allocate_on_comm_stream,
+            )
 
-        # Do MoE dispatch
-        # NOTES: the CPU will wait for GPU's signal to arrive,
-        # so this is not compatible with CUDA graph
-        (
-            recv_x,
-            recv_token_indices,
-            recv_token_probs,
-            num_recv_tokens_per_expert_list,
-            handle,
-            after_event_overlap,
-        ) = buffer.dispatch(
-            x,
-            topk_idx=token_indices,
-            topk_weights=token_probs,  # DeepEP only supports float32 probs
-            num_tokens_per_rank=num_tokens_per_rank,
-            num_tokens_per_rdma_rank=num_tokens_per_rdma_rank,
-            is_token_in_rank=is_token_in_rank,
-            num_tokens_per_expert=num_tokens_per_expert,
-            previous_event=event,  # wait in deepep::intra/inter_dispatch
-            async_finish=async_finish,
-            allocate_on_comm_stream=allocate_on_comm_stream,
-        )
+            # Do MoE dispatch
+            # NOTES: the CPU will wait for GPU's signal to arrive,
+            # so this is not compatible with CUDA graph
+            (
+                recv_x,
+                recv_token_indices,
+                recv_token_probs,
+                num_recv_tokens_per_expert_list,
+                handle,
+                after_event_overlap,
+            ) = buffer.dispatch(
+                x,
+                topk_idx=token_indices,
+                topk_weights=token_probs,  # DeepEP only supports float32 probs
+                num_tokens_per_rank=num_tokens_per_rank,
+                num_tokens_per_rdma_rank=num_tokens_per_rdma_rank,
+                is_token_in_rank=is_token_in_rank,
+                num_tokens_per_expert=num_tokens_per_expert,
+                previous_event=event,  # wait in deepep::intra/inter_dispatch
+                async_finish=async_finish,
+                allocate_on_comm_stream=allocate_on_comm_stream,
+            )
 
-        # Make sure current stream is synchronized
-        if async_finish:
-            after_event_overlap.current_stream_wait()
+            # Make sure current stream is synchronized
+            if async_finish:
+                after_event_overlap.current_stream_wait()
 
         # Save for backward
         ctx.group = group
@@ -157,22 +171,29 @@ class FusedDispatch(torch.autograd.Function):
         ctx, grad_output, grad_token_indices, grad_token_probs, grad_tokens_per_expert, grad_handle
     ):
         """Backward pass of fused dispatch."""
-        buffer = get_buffer(ctx.group, get_hidden_bytes(grad_output))
-        handle = ctx.handle
-        previous_event = None
-        if ctx.async_finish:
-            previous_event = EventOverlap(EventHandle())
-        grad_x, grad_token_probs, after_event = buffer.combine(
-            grad_output.contiguous(),
-            handle,
-            topk_weights=grad_token_probs.float(),
-            previous_event=previous_event,
-            async_finish=ctx.async_finish,
-            allocate_on_comm_stream=ctx.allocate_on_comm_stream,
+        prof = _get_xep_profiler()
+        prof_ctx = (
+            prof.sub_region("deepep_dispatch_bwd", category="deepep_comm")
+            if prof is not None
+            else nullcontext()
         )
-        # Make sure current stream is synchronized
-        if ctx.async_finish:
-            after_event.current_stream_wait()
+        with prof_ctx:
+            buffer = get_buffer(ctx.group, get_hidden_bytes(grad_output))
+            handle = ctx.handle
+            previous_event = None
+            if ctx.async_finish:
+                previous_event = EventOverlap(EventHandle())
+            grad_x, grad_token_probs, after_event = buffer.combine(
+                grad_output.contiguous(),
+                handle,
+                topk_weights=grad_token_probs.float(),
+                previous_event=previous_event,
+                async_finish=ctx.async_finish,
+                allocate_on_comm_stream=ctx.allocate_on_comm_stream,
+            )
+            # Make sure current stream is synchronized
+            if ctx.async_finish:
+                after_event.current_stream_wait()
         return grad_x, None, grad_token_probs, None, None, None, None
 
 
@@ -182,20 +203,27 @@ class FusedCombine(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, group, handle, async_finish=False, allocate_on_comm_stream=False):
         """Forward pass of fused combine."""
-        previous_event = None
-        if async_finish:
-            previous_event = EventOverlap(EventHandle())
-        buffer = get_buffer(group, get_hidden_bytes(x))
-        combined_x, _, after_event = buffer.combine(
-            x,
-            handle=handle,
-            async_finish=async_finish,
-            previous_event=previous_event,
-            allocate_on_comm_stream=allocate_on_comm_stream,
+        prof = _get_xep_profiler()
+        prof_ctx = (
+            prof.sub_region("deepep_combine_fwd", category="deepep_comm")
+            if prof is not None
+            else nullcontext()
         )
-        # Make sure current stream is synchronized
-        if async_finish:
-            after_event.current_stream_wait()
+        with prof_ctx:
+            previous_event = None
+            if async_finish:
+                previous_event = EventOverlap(EventHandle())
+            buffer = get_buffer(group, get_hidden_bytes(x))
+            combined_x, _, after_event = buffer.combine(
+                x,
+                handle=handle,
+                async_finish=async_finish,
+                previous_event=previous_event,
+                allocate_on_comm_stream=allocate_on_comm_stream,
+            )
+            # Make sure current stream is synchronized
+            if async_finish:
+                after_event.current_stream_wait()
 
         ctx.handle = handle
         ctx.group = group
@@ -206,20 +234,27 @@ class FusedCombine(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output, previous_event=None):
         """Backward pass of fused combine."""
-        previous_event = None
-        if ctx.async_finish:
-            previous_event = EventOverlap(EventHandle())
-        buffer = get_buffer(ctx.group, get_hidden_bytes(grad_output))
-        grad_x, _, _, _, _, after_event = buffer.dispatch(
-            grad_output.contiguous(),
-            handle=ctx.handle,
-            previous_event=previous_event,
-            async_finish=ctx.async_finish,
-            allocate_on_comm_stream=ctx.allocate_on_comm_stream,
+        prof = _get_xep_profiler()
+        prof_ctx = (
+            prof.sub_region("deepep_combine_bwd", category="deepep_comm")
+            if prof is not None
+            else nullcontext()
         )
-        # Make sure current stream is synchronized
-        if ctx.async_finish:
-            after_event.current_stream_wait()
+        with prof_ctx:
+            previous_event = None
+            if ctx.async_finish:
+                previous_event = EventOverlap(EventHandle())
+            buffer = get_buffer(ctx.group, get_hidden_bytes(grad_output))
+            grad_x, _, _, _, _, after_event = buffer.dispatch(
+                grad_output.contiguous(),
+                handle=ctx.handle,
+                previous_event=previous_event,
+                async_finish=ctx.async_finish,
+                allocate_on_comm_stream=ctx.allocate_on_comm_stream,
+            )
+            # Make sure current stream is synchronized
+            if ctx.async_finish:
+                after_event.current_stream_wait()
         return grad_x, None, None, None, None
 
 

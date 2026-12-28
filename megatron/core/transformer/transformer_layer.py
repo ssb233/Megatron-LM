@@ -516,7 +516,24 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         # this is only used to uniquely identify decode and non-decode cuda graph
         # runners in the cuda graph manager
         kwargs.pop("dynamic_inference_decode_only", None)
-        hidden_states, context = self._forward_attention(*args, **kwargs)
+        try:
+            from xep.monitor import get_active_profiler as _get_xep_profiler
+            prof = _get_xep_profiler()
+        except ImportError:
+            prof = None
+
+        if prof is not None:
+            if args:
+                args = (prof.mark_bwd_end(args[0], "attn_bwd", category="attention"),) + args[1:]
+            elif "hidden_states" in kwargs:
+                kwargs["hidden_states"] = prof.mark_bwd_end(
+                    kwargs["hidden_states"], "attn_bwd", category="attention"
+                )
+            with prof.sub_region("attn_fwd", category="attention"):
+                hidden_states, context = self._forward_attention(*args, **kwargs)
+            hidden_states = prof.mark_bwd_start(hidden_states, "attn_bwd", category="attention")
+        else:
+            hidden_states, context = self._forward_attention(*args, **kwargs)
         output = self._forward_mlp(
             hidden_states,
             kwargs.get("inference_context", None),

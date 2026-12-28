@@ -439,16 +439,34 @@ def finalize_model_grads(
     # All-reduce / reduce-scatter across DP replicas.
     if config.timers is not None:
         config.timers('all-grads-sync', log_level=1).start(barrier=config.barrier_with_L1_time)
+    try:
+        from xep.monitor import get_active_profiler as _get_xep_profiler
+        _xep_prof = _get_xep_profiler()
+    except ImportError:
+        _xep_prof = None
     if getattr(config, 'enable_xep', False):
         from xep.megatron_adapter import sync_model_expert_grads
 
-        sync_model_expert_grads(model, before_ddp_finish=True)
-    for model_chunk in model:
-        model_chunk.finish_grad_sync(force_all_reduce=force_all_reduce)
+        if _xep_prof is not None:
+            with _xep_prof.sub_region("xep_grad_sync_exposed", category="shadow_wgrad_sync"):
+                sync_model_expert_grads(model, before_ddp_finish=True)
+        else:
+            sync_model_expert_grads(model, before_ddp_finish=True)
+    if _xep_prof is not None:
+        with _xep_prof.sub_region("ddp_finish_grad_sync", category=None):
+            for model_chunk in model:
+                model_chunk.finish_grad_sync(force_all_reduce=force_all_reduce)
+    else:
+        for model_chunk in model:
+            model_chunk.finish_grad_sync(force_all_reduce=force_all_reduce)
     if getattr(config, 'enable_xep', False):
         from xep.megatron_adapter import sync_model_expert_grads
 
-        sync_model_expert_grads(model, before_ddp_finish=False)
+        if _xep_prof is not None:
+            with _xep_prof.sub_region("xep_grad_sync_exposed", category="shadow_wgrad_sync"):
+                sync_model_expert_grads(model, before_ddp_finish=False)
+        else:
+            sync_model_expert_grads(model, before_ddp_finish=False)
     if config.timers is not None:
         config.timers('all-grads-sync').stop()
 

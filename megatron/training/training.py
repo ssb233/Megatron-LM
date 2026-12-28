@@ -1600,10 +1600,44 @@ def dummy_train_step(data_iterator):
             batch = get_batch_on_this_cp_rank(batch)
 
 
+def _get_xep_step_profiler():
+    try:
+        from xep.monitor import get_active_profiler
+        return get_active_profiler()
+    except ImportError:
+        return None
+
+
 def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=None):
     """Single training step."""
+    prof = _get_xep_step_profiler()
+    if prof is None:
+        return _train_step_impl(
+            forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=iteration
+        )
+    use_cuda_evt = torch.cuda.is_available()
+    step_start_evt = torch.cuda.Event(enable_timing=True) if use_cuda_evt else None
+    step_end_evt = torch.cuda.Event(enable_timing=True) if use_cuda_evt else None
+    t_wall_0 = time.perf_counter()
+    if step_start_evt is not None:
+        step_start_evt.record()
+    try:
+        return _train_step_impl(
+            forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=iteration
+        )
+    finally:
+        if step_end_evt is not None:
+            step_end_evt.record()
+            step_end_evt.synchronize()
+            prof.record_detail("step_gpu_total", float(step_start_evt.elapsed_time(step_end_evt)))
+        prof.end_step(step_total_ms=(time.perf_counter() - t_wall_0) * 1000.0)
+
+
+def _train_step_impl(forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=None):
+    """Inner implementation of single training step."""
     args = get_args()
     timers = get_timers()
+    prof = _get_xep_step_profiler()
 
     rerun_state_machine = get_rerun_state_machine()
     save_dgrads_in_this_iteration = (args.save_dgrads_interval is not None and
@@ -1612,11 +1646,13 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
                                      (iteration + 1) % args.save_wgrads_interval == 0)
     while rerun_state_machine.should_run_forward_backward(data_iterator):
         # Set grad to zero.
-        for model_chunk in model:
-            model_chunk.zero_grad_buffer()
-            # If saving main_grads in this iteration, then all-reduce instead of reduce-scatter.
-            model_chunk.force_all_reduce = save_wgrads_in_this_iteration
-        optimizer.zero_grad()
+        _zg_ctx = prof.sub_region("zero_grad", category=None) if prof is not None else nullcontext()
+        with _zg_ctx:
+            for model_chunk in model:
+                model_chunk.zero_grad_buffer()
+                # If saving main_grads in this iteration, then all-reduce instead of reduce-scatter.
+                model_chunk.force_all_reduce = save_wgrads_in_this_iteration
+            optimizer.zero_grad()
 
         if has_nvidia_modelopt:
             # [ModelOpt]: Pipeline-parallel Distillation stacks student and teacher tensors
@@ -1649,18 +1685,24 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         # Forward pass.
         if save_dgrads_in_this_iteration:
             enable_dgrad_logging(model, args.save)
-        losses_reduced = forward_backward_func(
-            forward_step_func=forward_step_func,
-            data_iterator=data_iterator,
-            model=model,
-            num_microbatches=get_num_microbatches(),
-            seq_length=args.seq_length,
-            micro_batch_size=args.micro_batch_size,
-            decoder_seq_length=args.decoder_seq_length,
-            forward_only=False,
-            adjust_tensor_shapes_fn=adjust_tensor_shapes_fn,
-            force_all_reduce=save_wgrads_in_this_iteration,
+        _fb_ctx = (
+            prof.sub_region("forward_backward_total", category=None)
+            if prof is not None
+            else nullcontext()
         )
+        with _fb_ctx:
+            losses_reduced = forward_backward_func(
+                forward_step_func=forward_step_func,
+                data_iterator=data_iterator,
+                model=model,
+                num_microbatches=get_num_microbatches(),
+                seq_length=args.seq_length,
+                micro_batch_size=args.micro_batch_size,
+                decoder_seq_length=args.decoder_seq_length,
+                forward_only=False,
+                adjust_tensor_shapes_fn=adjust_tensor_shapes_fn,
+                force_all_reduce=save_wgrads_in_this_iteration,
+            )
         if save_dgrads_in_this_iteration:
             save_dgrads(iteration + 1)
             disable_dgrad_logging()
@@ -1700,7 +1742,9 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     # Update parameters.
 
     timers('optimizer', log_level=1).start(barrier=args.barrier_with_L1_time)
-    update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+    _opt_ctx = prof.sub_region("optimizer_step", category=None) if prof is not None else nullcontext()
+    with _opt_ctx:
+        update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
 
     # get max attention logit for logging and run clip_qk()
     # Part of MuonClip Optimizer step
@@ -1720,10 +1764,16 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
     ):
         from xep.megatron_adapter import broadcast_model_updated_weights_zero1
 
-        broadcast_model_updated_weights_zero1(
-            model,
-            sync_param_gather=getattr(args, "overlap_param_gather", False),
+        _wp_ctx = (
+            prof.sub_region("xep_weight_push", category="shadow_wgrad_sync")
+            if prof is not None
+            else nullcontext()
         )
+        with _wp_ctx:
+            broadcast_model_updated_weights_zero1(
+                model,
+                sync_param_gather=getattr(args, "overlap_param_gather", False),
+            )
     # grad_norm and num_zeros_in_grad will be None on ranks without trainable params,
     # so we must gather across mp ranks
     grad_norm = reduce_max_stat_across_model_parallel_group(grad_norm)
