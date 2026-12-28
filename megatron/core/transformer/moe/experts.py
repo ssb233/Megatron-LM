@@ -538,6 +538,7 @@ class _TorchGroupedMMFusedMainGrad(torch.autograd.Function):
             x = x.contiguous()
         y = torch._grouped_mm(x, w_3d_nk.transpose(-1, -2), offs=gmm_offs)
         ctx.save_for_backward(x, w_3d_nk, gmm_offs)
+        ctx.first_mb_flag_param = weights[0]
         ctx.main_grads = main_grads
         ctx.forward_contig_slab = forward_contig_slab
         ctx.ddp_owner = ddp_owner
@@ -551,8 +552,21 @@ class _TorchGroupedMMFusedMainGrad(torch.autograd.Function):
             dy = dy.contiguous()
         dx = torch._grouped_mm(dy, w_3d_nk, offs=gmm_offs)
         dw_nk = torch._grouped_mm(dy.transpose(0, 1), x, offs=gmm_offs)
+        w0 = ctx.first_mb_flag_param
+        # On the first microbatch after DDP zero_grad_buffer(), main_grad is guaranteed zero:
+        # copy_ saves 40% HBM bandwidth vs read-modify-write add_ (6 B/elem vs 10 B/elem).
+        use_copy = (not getattr(w0, "grad_added_to_main_grad", True)) and (not is_graph_capturing())
         if ctx.forward_contig_slab is not None:
-            ctx.forward_contig_slab.add_(dw_nk)
+            if use_copy:
+                ctx.forward_contig_slab.copy_(dw_nk)
+            else:
+                ctx.forward_contig_slab.add_(dw_nk)
+        elif use_copy and hasattr(torch, "_foreach_copy_"):
+            try:
+                torch._foreach_copy_(ctx.main_grads, list(dw_nk.unbind(0)))
+            except RuntimeError:
+                for mg, g in zip(ctx.main_grads, dw_nk.unbind(0)):
+                    mg.copy_(g)
         elif hasattr(torch, "_foreach_add_"):
             try:
                 torch._foreach_add_(ctx.main_grads, list(dw_nk.unbind(0)))
@@ -561,7 +575,12 @@ class _TorchGroupedMMFusedMainGrad(torch.autograd.Function):
                     mg.add_(g)
         else:
             for mg, g in zip(ctx.main_grads, dw_nk.unbind(0)):
-                mg.add_(g)
+                if use_copy:
+                    mg.copy_(g)
+                else:
+                    mg.add_(g)
+        if use_copy:
+            w0.grad_added_to_main_grad = True
         ddp_owner = ctx.ddp_owner
         if ddp_owner is not None and ddp_owner.ddp_config.overlap_grad_reduce:
             if not is_graph_capturing():
