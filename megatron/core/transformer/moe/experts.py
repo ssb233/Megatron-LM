@@ -2,6 +2,7 @@
 
 import copy
 import logging
+import os
 from copy import deepcopy
 from functools import partial
 from math import ceil
@@ -605,6 +606,10 @@ class TEGroupedMLP(MegatronModule):
             self.quantization_padding = Fp8Padding(self.num_local_experts)
             self.quantization_unpadding = Fp8Unpadding(self.num_local_experts)
 
+        self._use_torch_grouped_mm = os.environ.get(
+            "XEP_USE_TORCH_GROUPED_MM", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
+
     @staticmethod
     def _apply_bias(intermediate_parallel, bias_parallel, tokens_per_expert, permuted_probs):
         if bias_parallel is None:
@@ -642,17 +647,52 @@ class TEGroupedMLP(MegatronModule):
         Return:
             output (torch.Tensor): The output of the local experts.
         """
-        tokens_per_expert = tokens_per_expert.tolist()
-        if self.config.fp8 or self.config.fp4:
-            actual_tokens_per_expert = tokens_per_expert
-            permuted_local_hidden_states, tokens_per_expert = self.quantization_padding(
-                permuted_local_hidden_states, tokens_per_expert
-            )
-            permuted_probs, _ = self.quantization_padding(
-                permuted_probs.unsqueeze(-1), actual_tokens_per_expert
-            )
-        else:
+        use_torch_gmm = (
+            self._use_torch_grouped_mm
+            and hasattr(torch, "_grouped_mm")
+            and not self.config.add_bias_linear
+            and not self.config.fp8
+            and not self.config.fp4
+            and not self.config.delay_wgrad_compute
+            and self.tp_group.size() == 1
+            and not self.offload_expert_fc1
+            and not self.offload_moe_act
+            and permuted_local_hidden_states.is_cuda
+            and permuted_local_hidden_states.ndim == 2
+            and permuted_local_hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and permuted_local_hidden_states.shape[0] > 0
+            and hasattr(self.linear_fc1, "weight0")
+            and hasattr(self.linear_fc2, "weight0")
+        )
+        gmm_offs = None
+        if use_torch_gmm:
+            if isinstance(tokens_per_expert, torch.Tensor) and tokens_per_expert.is_cuda:
+                gmm_offs = tokens_per_expert.to(dtype=torch.int32).cumsum(0, dtype=torch.int32)
+            elif isinstance(tokens_per_expert, torch.Tensor):
+                gmm_offs = (
+                    tokens_per_expert.to(dtype=torch.int32)
+                    .cumsum(0, dtype=torch.int32)
+                    .to(device=permuted_local_hidden_states.device, non_blocking=True)
+                )
+            else:
+                gmm_offs = (
+                    torch.tensor(tokens_per_expert, dtype=torch.int32)
+                    .cumsum(0, dtype=torch.int32)
+                    .to(device=permuted_local_hidden_states.device, non_blocking=True)
+                )
             permuted_probs = permuted_probs.unsqueeze(-1)
+        else:
+            tokens_per_expert = tokens_per_expert.tolist()
+            if self.config.fp8 or self.config.fp4:
+                actual_tokens_per_expert = tokens_per_expert
+                permuted_local_hidden_states, tokens_per_expert = self.quantization_padding(
+                    permuted_local_hidden_states, tokens_per_expert
+                )
+                permuted_probs, _ = self.quantization_padding(
+                    permuted_probs.unsqueeze(-1), actual_tokens_per_expert
+                )
+            else:
+                permuted_probs = permuted_probs.unsqueeze(-1)
 
         if self.config.moe_apply_probs_on_input:
             assert (
@@ -664,18 +704,28 @@ class TEGroupedMLP(MegatronModule):
             # Probs already applied, so reset to 1.
             permuted_probs = torch.ones_like(permuted_probs)
 
-        with off_interface(
-            self.offload_expert_fc1, permuted_local_hidden_states, "expert_fc1"
-        ) as permuted_local_hidden_states:
-            fc1_output, bias_parallel = self.linear_fc1(
-                permuted_local_hidden_states, tokens_per_expert
-            )
-        if self.offload_expert_fc1:
-            fc1_output = off_interface.group_commit(
-                fc1_output,
-                name="expert_fc1",
-                forced_released_tensors=[permuted_local_hidden_states],
-            )
+        if use_torch_gmm:
+            for _hook in self.linear_fc1._forward_pre_hooks.values():
+                _hook(self.linear_fc1, ())
+            w1_3d = torch.stack(
+                [getattr(self.linear_fc1, f"weight{i}") for i in range(self.num_local_experts)],
+                dim=0,
+            ).transpose(-1, -2)
+            fc1_output = torch._grouped_mm(permuted_local_hidden_states, w1_3d, offs=gmm_offs)
+            bias_parallel = None
+        else:
+            with off_interface(
+                self.offload_expert_fc1, permuted_local_hidden_states, "expert_fc1"
+            ) as permuted_local_hidden_states:
+                fc1_output, bias_parallel = self.linear_fc1(
+                    permuted_local_hidden_states, tokens_per_expert
+                )
+            if self.offload_expert_fc1:
+                fc1_output = off_interface.group_commit(
+                    fc1_output,
+                    name="expert_fc1",
+                    forced_released_tensors=[permuted_local_hidden_states],
+                )
 
         def bias_act_func(intermediate_parallel, bias_parallel, permuted_probs):
             if self.config.use_te_activation_func:
@@ -745,7 +795,17 @@ class TEGroupedMLP(MegatronModule):
             with off_interface(self.offload_moe_act, fc1_output, "moe_act") as fc1_output:
                 bias_act_output = bias_act_func(fc1_output, bias_parallel, permuted_probs)
 
-        output, output_bias = self.linear_fc2(bias_act_output, tokens_per_expert)
+        if use_torch_gmm:
+            for _hook in self.linear_fc2._forward_pre_hooks.values():
+                _hook(self.linear_fc2, ())
+            w2_3d = torch.stack(
+                [getattr(self.linear_fc2, f"weight{i}") for i in range(self.num_local_experts)],
+                dim=0,
+            ).transpose(-1, -2)
+            output = torch._grouped_mm(bias_act_output, w2_3d, offs=gmm_offs)
+            output_bias = None
+        else:
+            output, output_bias = self.linear_fc2(bias_act_output, tokens_per_expert)
         if self.activation_recompute:
             self.activation_checkpoint.discard_output_and_register_recompute(output)
 
