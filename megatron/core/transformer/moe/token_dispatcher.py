@@ -1118,6 +1118,7 @@ class _DeepepManager(_DispatchManager):
         num_experts: int,
         config: TransformerConfig,
         xep_ctx=None,
+        eplb_ctx=None,
     ):
         """
         Initialize the DeepEP dispatcher.
@@ -1130,17 +1131,22 @@ class _DeepepManager(_DispatchManager):
             num_experts (int): The total number of experts in the group.
             config (TransformerConfig): The configuration for the transformer model.
             xep_ctx (Optional[MegatronXEPLayerContext]): Optional XEP runtime context.
+            eplb_ctx (Optional[EPLBLayerContext]): Optional DeepSeek EPLB baseline context.
         """
         self.group = group
         self.num_local_experts = num_local_experts
         self.config = config
         self.xep_ctx = xep_ctx
+        self.eplb_ctx = eplb_ctx
 
         self.router_topk = router_topk
         self.num_experts = num_experts
-        self.num_physical_experts = (
-            xep_ctx.plan.num_physical_experts if xep_ctx is not None else num_experts
-        )
+        if xep_ctx is not None:
+            self.num_physical_experts = xep_ctx.plan.num_physical_experts
+        elif eplb_ctx is not None:
+            self.num_physical_experts = eplb_ctx.num_physical_experts
+        else:
+            self.num_physical_experts = num_experts
         self.router_dtype = config.moe_router_dtype
         self.capacity_factor = config.moe_expert_capacity_factor
         self.permute_fusion = config.moe_permute_fusion
@@ -1198,6 +1204,9 @@ class _DeepepManager(_DispatchManager):
                 deepep_buffer=deepep_buffer,
             )
             dispatch_indices = plan_res.phys_topk_ids
+            dispatch_num_experts = self.num_physical_experts
+        elif self.eplb_ctx is not None:
+            dispatch_indices = self.eplb_ctx.remap_and_record(self.token_indices)
             dispatch_num_experts = self.num_physical_experts
         if self.xep_ctx is not None and self.xep_ctx.config.hierarchical_comm:
             from xep.megatron_adapter import hierarchical_dispatch_with_autograd
@@ -1374,6 +1383,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         config: TransformerConfig,
         pg_collection: Optional[ProcessGroupCollection] = None,
         xep_ctx=None,
+        eplb_ctx=None,
     ):
         """
         Initialize the Flex token dispatcher.
@@ -1384,16 +1394,18 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
             config (TransformerConfig): Configuration for the transformer model.
             pg_collection (ProcessGroupCollection, optional): Process groups for MoE operations.
             xep_ctx (Optional[MegatronXEPLayerContext]): Optional XEP runtime context.
+            eplb_ctx (Optional[EPLBLayerContext]): Optional DeepSeek EPLB baseline context.
         """
         super().__init__(config=config, pg_collection=pg_collection)
 
         self.num_local_experts = num_local_experts
         self.local_expert_indices = local_expert_indices
         self.xep_ctx = xep_ctx
+        self.eplb_ctx = eplb_ctx
         self._xep_enabled = xep_ctx is not None
         assert self.tp_size * self.ep_size > 1, "Flex token dispatcher requires TPxEP > 1"
-        if self._xep_enabled:
-            assert self.tp_size == 1, "XEP requires expert_tensor_parallel_size == 1"
+        if self._xep_enabled or eplb_ctx is not None:
+            assert self.tp_size == 1, "XEP/EPLB requires expert_tensor_parallel_size == 1"
         if self.config.moe_flex_dispatcher_backend == "deepep":
             self._comm_manager = _DeepepManager(
                 group=self.tp_ep_group,
@@ -1402,6 +1414,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
                 num_experts=self.tp_size * self.config.num_moe_experts,
                 config=self.config,
                 xep_ctx=self.xep_ctx,
+                eplb_ctx=self.eplb_ctx,
             )
             self.cudagraph_attrs = ['_comm_manager.token_probs', '_comm_manager.token_indices']
         elif self.config.moe_flex_dispatcher_backend == "hybridep":

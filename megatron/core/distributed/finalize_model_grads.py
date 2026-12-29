@@ -1,6 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from functools import partial
+import os
 from typing import Callable, List, Optional, Union
 
 import torch
@@ -467,6 +468,14 @@ def finalize_model_grads(
                 sync_model_expert_grads(model, before_ddp_finish=False)
         else:
             sync_model_expert_grads(model, before_ddp_finish=False)
+    elif os.environ.get("XEP_ENABLE_EPLB", "0").strip().lower() in ("1", "true", "yes", "on"):
+        from xep.eplb_baseline import sync_eplb_replica_grads
+
+        if _xep_prof is not None:
+            with _xep_prof.sub_region("eplb_grad_sync", category="shadow_wgrad_sync"):
+                sync_eplb_replica_grads(model)
+        else:
+            sync_eplb_replica_grads(model)
     if config.timers is not None:
         config.timers('all-grads-sync').stop()
 

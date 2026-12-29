@@ -209,8 +209,14 @@ class TopKRouter(Router):
 
         # Optional deterministic routing skew benchmark knob (0.0 = disabled; applies identically
         # to baselines and XEP for controlled Base MaxVio -> Speedup Roofline evaluation).
+        # Set XEP_ROUTER_SKEW_SHIFT_INTERVAL=K (>0) to rotate hot GPUs every K iterations
+        # (non-stationary workload benchmark comparing periodic EPLB lag vs online XEP).
         self._xep_skew_strength = float(os.environ.get("XEP_ROUTER_SKEW_STRENGTH", "0.0") or "0.0")
+        self._xep_skew_shift_interval = int(
+            os.environ.get("XEP_ROUTER_SKEW_SHIFT_INTERVAL", "0") or "0"
+        )
         self._xep_skew_bias_cache = None
+        self._xep_skew_cached_phase = -1
 
     def _maintain_float32_expert_bias(self):
         """
@@ -662,8 +668,17 @@ class TopKRouter(Router):
             # Apply force load balancing with random logits for benchmark
             logits = apply_random_logits(logits)
         elif self._xep_skew_strength > 0.0:
+            phase = 0
+            if self._xep_skew_shift_interval > 0:
+                try:
+                    from megatron.training.global_vars import get_args
+
+                    phase = int(getattr(get_args(), "curr_iteration", 0)) // self._xep_skew_shift_interval
+                except Exception:
+                    phase = 0
             if (
                 self._xep_skew_bias_cache is None
+                or self._xep_skew_cached_phase != phase
                 or self._xep_skew_bias_cache.device != logits.device
                 or self._xep_skew_bias_cache.dtype != logits.dtype
             ):
@@ -671,8 +686,8 @@ class TopKRouter(Router):
                 num_e = int(self.config.num_moe_experts)
                 base_e = max(1, num_e // ep)
                 layer_idx = max(1, int(self.layer_number or 1))
-                hot_g = (layer_idx * 3 + 1) % ep
-                warm_g = (layer_idx * 5 + 2) % ep
+                hot_g = (layer_idx * 3 + 1 + phase) % ep
+                warm_g = (layer_idx * 5 + 2 + phase) % ep
                 if ep > 1 and warm_g == hot_g:
                     warm_g = (hot_g + 1) % ep
                 bias = torch.zeros(num_e, dtype=logits.dtype, device=logits.device)
@@ -682,6 +697,7 @@ class TopKRouter(Router):
                         0.5 * self._xep_skew_strength
                     )
                 self._xep_skew_bias_cache = bias
+                self._xep_skew_cached_phase = phase
             scale = logits.detach().float().std().clamp_min(1e-3).to(dtype=logits.dtype)
             logits = logits + self._xep_skew_bias_cache * scale
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import os
 from typing import Optional, Protocol, Union
 
 import torch
@@ -99,6 +100,7 @@ class BaseMoELayer(MegatronModule, ABC):
         assert ep_size > 0, "Expected non-negative expert parallel size"
 
         self.xep_ctx = None
+        self.eplb_ctx = None
         if getattr(self.config, "enable_xep", False):
             from xep.megatron_adapter import build_layer_xep_context
 
@@ -119,9 +121,28 @@ class BaseMoELayer(MegatronModule, ABC):
             self.num_local_experts = self.xep_ctx.plan.local_num_experts
             num_physical_experts = self.xep_ctx.plan.num_physical_experts
         else:
-            assert self.config.num_moe_experts % ep_size == 0
-            self.num_local_experts = self.config.num_moe_experts // ep_size
-            num_physical_experts = self.config.num_moe_experts
+            _eplb_on = os.environ.get("XEP_ENABLE_EPLB", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            if _eplb_on:
+                from xep.eplb_baseline import build_layer_eplb_context
+
+                self.eplb_ctx = build_layer_eplb_context(
+                    self.config,
+                    self.ep_group,
+                    ep_rank=ep_rank,
+                    ep_size=ep_size,
+                    layer_number=layer_number,
+                )
+                self.num_local_experts = self.eplb_ctx.local_num_experts
+                num_physical_experts = self.eplb_ctx.num_physical_experts
+            else:
+                assert self.config.num_moe_experts % ep_size == 0
+                self.num_local_experts = self.config.num_moe_experts // ep_size
+                num_physical_experts = self.config.num_moe_experts
 
         local_expert_indices_offset = ep_rank * self.num_local_experts
 
@@ -237,6 +258,7 @@ class MoELayer(BaseMoELayer):
                 config=self.config,
                 pg_collection=pg_collection,
                 xep_ctx=self.xep_ctx,
+                eplb_ctx=self.eplb_ctx,
             )
         else:
             raise ValueError(
@@ -254,6 +276,10 @@ class MoELayer(BaseMoELayer):
             from xep.megatron_adapter import setup_experts_after_build
 
             setup_experts_after_build(self.experts, self.xep_ctx)
+        elif self.eplb_ctx is not None:
+            from xep.eplb_baseline import setup_eplb_experts_after_build
+
+            setup_eplb_experts_after_build(self.experts, self.eplb_ctx)
 
         # Initialize shared experts
         if self.use_shared_expert:

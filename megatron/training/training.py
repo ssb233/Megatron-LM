@@ -1780,6 +1780,21 @@ def _train_step_impl(forward_step_func, data_iterator, model, optimizer, opt_par
                 model,
                 sync_param_gather=getattr(args, "overlap_param_gather", False),
             )
+    elif update_successful and os.environ.get("XEP_ENABLE_EPLB", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        from xep.eplb_baseline import maybe_rebalance_eplb
+
+        _eplb_ctx = (
+            prof.sub_region("eplb_rebalance_migrate", category="shadow_wgrad_sync")
+            if prof is not None
+            else nullcontext()
+        )
+        with _eplb_ctx:
+            maybe_rebalance_eplb(model, optimizer, int(getattr(args, "curr_iteration", 0)) + 1)
     # grad_norm and num_zeros_in_grad will be None on ranks without trainable params,
     # so we must gather across mp ranks
     grad_norm = reduce_max_stat_across_model_parallel_group(grad_norm)
