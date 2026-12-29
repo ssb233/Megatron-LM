@@ -1450,7 +1450,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         receive the same tokens.
         """
         num_local_tokens = routing_map.shape[0]
-        if self._xep_enabled:
+        if self._xep_enabled or self.eplb_ctx is not None:
             # Logical routing width E differs from physical ep_size * num_local_experts (P=2E or (1+rho)E).
             # Keep logical width E through setup_metadata; remap logical->physical happens inside dispatch().
             return routing_map.contiguous(), probs.contiguous()
