@@ -1374,6 +1374,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         config: TransformerConfig,
         pg_collection: Optional[ProcessGroupCollection] = None,
         xep_ctx=None,
+        ultraep_ctx=None,
     ):
         """
         Initialize the Flex token dispatcher.
@@ -1384,22 +1385,30 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
             config (TransformerConfig): Configuration for the transformer model.
             pg_collection (ProcessGroupCollection, optional): Process groups for MoE operations.
             xep_ctx (Optional[MegatronXEPLayerContext]): Optional XEP runtime context.
+            ultraep_ctx (Optional[UltraEPLayerContext]): Optional UltraEP baseline context.
         """
         super().__init__(config=config, pg_collection=pg_collection)
 
         self.num_local_experts = num_local_experts
         self.local_expert_indices = local_expert_indices
         self.xep_ctx = xep_ctx
+        self.ultraep_ctx = ultraep_ctx
         self._xep_enabled = xep_ctx is not None
         assert self.tp_size * self.ep_size > 1, "Flex token dispatcher requires TPxEP > 1"
-        if self._xep_enabled:
-            assert self.tp_size == 1, "XEP requires expert_tensor_parallel_size == 1"
+        if self._xep_enabled or ultraep_ctx is not None:
+            assert self.tp_size == 1, "XEP/UltraEP requires expert_tensor_parallel_size == 1"
+        # UltraEP expands routing_map/probs to physical width P = EP * (M + R) BEFORE preprocess.
+        comm_num_experts = (
+            self.tp_size * ultraep_ctx.num_physical_experts
+            if ultraep_ctx is not None
+            else self.tp_size * self.config.num_moe_experts
+        )
         if self.config.moe_flex_dispatcher_backend == "deepep":
             self._comm_manager = _DeepepManager(
                 group=self.tp_ep_group,
                 num_local_experts=self.num_local_experts,
                 router_topk=self.tp_size * self.config.moe_router_topk,
-                num_experts=self.tp_size * self.config.num_moe_experts,
+                num_experts=comm_num_experts,
                 config=self.config,
                 xep_ctx=self.xep_ctx,
             )

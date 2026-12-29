@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import os
 from typing import Optional, Protocol, Union
 
 import torch
@@ -99,6 +100,7 @@ class BaseMoELayer(MegatronModule, ABC):
         assert ep_size > 0, "Expected non-negative expert parallel size"
 
         self.xep_ctx = None
+        self.ultraep_ctx = None
         if getattr(self.config, "enable_xep", False):
             from xep.megatron_adapter import build_layer_xep_context
 
@@ -118,6 +120,23 @@ class BaseMoELayer(MegatronModule, ABC):
             )
             self.num_local_experts = self.xep_ctx.plan.local_num_experts
             num_physical_experts = self.xep_ctx.plan.num_physical_experts
+        elif os.environ.get("XEP_ENABLE_ULTRAEP", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        ):
+            from xep.ultraep_baseline import build_layer_ultraep_context
+
+            self.ultraep_ctx = build_layer_ultraep_context(
+                self.config,
+                self.ep_group,
+                ep_rank=ep_rank,
+                ep_size=ep_size,
+                layer_number=layer_number,
+            )
+            self.num_local_experts = self.ultraep_ctx.num_local_physical
+            num_physical_experts = self.ultraep_ctx.num_physical_experts
         else:
             assert self.config.num_moe_experts % ep_size == 0
             self.num_local_experts = self.config.num_moe_experts // ep_size
@@ -147,6 +166,8 @@ class BaseMoELayer(MegatronModule, ABC):
         """Set the layer number for the MoE layer."""
         self.layer_number = layer_number
         self.router.set_layer_number(layer_number)
+        if getattr(self, "ultraep_ctx", None) is not None and layer_number is not None:
+            self.ultraep_ctx.layer_number = int(layer_number)
 
 
 class MoELayer(BaseMoELayer):
@@ -237,16 +258,22 @@ class MoELayer(BaseMoELayer):
                 config=self.config,
                 pg_collection=pg_collection,
                 xep_ctx=self.xep_ctx,
+                ultraep_ctx=self.ultraep_ctx,
             )
         else:
             raise ValueError(
                 f"Unsupported token dispatcher type: {config.moe_token_dispatcher_type}"
             )
 
-        # Initialize experts
+        # Initialize experts (UltraEP allocates ONLY M master params; R replica slots live in shared Manager buffers)
+        experts_num_local = (
+            self.ultraep_ctx.num_local_master
+            if self.ultraep_ctx is not None
+            else self.num_local_experts
+        )
         self.experts = build_module(
             self.submodules.experts,
-            self.num_local_experts,
+            experts_num_local,
             self.config,
             pg_collection=pg_collection,
         )
@@ -254,6 +281,13 @@ class MoELayer(BaseMoELayer):
             from xep.megatron_adapter import setup_experts_after_build
 
             setup_experts_after_build(self.experts, self.xep_ctx)
+        elif self.ultraep_ctx is not None:
+            from xep.ultraep_baseline import setup_ultraep_experts_after_build
+
+            assert not self.moe_layer_recompute, (
+                "UltraEP baseline does not support full moe_layer_recompute"
+            )
+            setup_ultraep_experts_after_build(self.experts, self.ultraep_ctx)
 
         # Initialize shared experts
         if self.use_shared_expert:
@@ -421,17 +455,37 @@ class MoELayer(BaseMoELayer):
             except ImportError:
                 prof = None
 
+            ultraep_vid = None
             try:
                 if "route" in self.fwd_execution_map:
                     shared_expert_output = self.shared_experts_compute(hidden_states)
                     if prof is not None:
-                        with prof.sub_region("moe_router_preprocess", category=None):
-                            probs, routing_map = self.route(hidden_states, padding_mask)
-                            hidden_states, probs = self.preprocess(
-                                hidden_states, probs, routing_map
+                        if self.ultraep_ctx is not None:
+                            with prof.sub_region("moe_router_preprocess", category=None):
+                                probs, routing_map = self.route(hidden_states, padding_mask)
+                            ultraep_vid, probs, routing_map = (
+                                self.ultraep_ctx.forward_plan_and_reroute(
+                                    self.experts, probs, routing_map
+                                )
                             )
+                            with prof.sub_region("moe_router_preprocess", category=None):
+                                hidden_states, probs = self.preprocess(
+                                    hidden_states, probs, routing_map
+                                )
+                        else:
+                            with prof.sub_region("moe_router_preprocess", category=None):
+                                probs, routing_map = self.route(hidden_states, padding_mask)
+                                hidden_states, probs = self.preprocess(
+                                    hidden_states, probs, routing_map
+                                )
                     else:
                         probs, routing_map = self.route(hidden_states, padding_mask)
+                        if self.ultraep_ctx is not None:
+                            ultraep_vid, probs, routing_map = (
+                                self.ultraep_ctx.forward_plan_and_reroute(
+                                    self.experts, probs, routing_map
+                                )
+                            )
                         hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
 
                     if intermediate_tensors is not None:
@@ -458,6 +512,11 @@ class MoELayer(BaseMoELayer):
 
                     if _PENDING_WEIGHT_PUSHES:
                         finish_pending_weight_push()
+                elif self.ultraep_ctx is not None:
+                    self.ultraep_ctx.wait_pending_fwd_weight_sync()
+                    dispatched_input = self.ultraep_ctx.attach_start_grad_reduce(
+                        dispatched_input, ultraep_vid
+                    )
                 if prof is not None:
                     dispatched_input = prof.mark_bwd_end(
                         dispatched_input, "moe_experts_bwd", category="moe_grouped_gemm"
@@ -472,7 +531,15 @@ class MoELayer(BaseMoELayer):
                 assert (
                     mlp_bias is None
                 ), f"mlp_bias is not supported for {type(self.token_dispatcher)}"
+                if self.ultraep_ctx is not None:
+                    output = self.ultraep_ctx.attach_restore_replica_weights_before_combine(
+                        output, ultraep_vid
+                    )
                 output = self.combine(output)
+                if self.ultraep_ctx is not None:
+                    output = self.ultraep_ctx.attach_restore_replica_weights_after_combine(
+                        output, ultraep_vid
+                    )
 
                 if intermediate_tensors is not None:
                     return output, mlp_bias

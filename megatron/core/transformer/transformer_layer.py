@@ -516,6 +516,14 @@ class TransformerLayer(GraphableMegatronModule, BaseTransformerLayer):
         # this is only used to uniquely identify decode and non-decode cuda graph
         # runners in the cuda graph manager
         kwargs.pop("dynamic_inference_decode_only", None)
+        ultraep_ctx = getattr(self.mlp, "ultraep_ctx", None) if self.is_moe_layer else None
+        if ultraep_ctx is not None:
+            if args:
+                args = (ultraep_ctx.attach_join_grad_reduce(args[0]),) + args[1:]
+            elif "hidden_states" in kwargs:
+                kwargs["hidden_states"] = ultraep_ctx.attach_join_grad_reduce(
+                    kwargs["hidden_states"]
+                )
         try:
             from xep.monitor import get_active_profiler as _get_xep_profiler
             prof = _get_xep_profiler()
