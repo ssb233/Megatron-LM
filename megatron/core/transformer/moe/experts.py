@@ -544,7 +544,7 @@ class _TorchGroupedMMFusedMainGrad(torch.autograd.Function):
         x,
         w_3d_nk,
         gmm_offs,
-        first_mb_flag_param,
+        weights,
         main_grads,
         forward_contig_slab,
         ddp_owner,
@@ -558,7 +558,7 @@ class _TorchGroupedMMFusedMainGrad(torch.autograd.Function):
             x = x.contiguous()
         y = torch._grouped_mm(x, w_3d_nk.transpose(-1, -2), offs=gmm_offs)
         ctx.save_for_backward(x, w_3d_nk, gmm_offs)
-        ctx.first_mb_flag_param = first_mb_flag_param
+        ctx.first_mb_flag_param = weights[0]
         ctx.main_grads = main_grads
         ctx.forward_contig_slab = forward_contig_slab
         ctx.ddp_owner = ddp_owner
@@ -829,11 +829,14 @@ class TEGroupedMLP(MegatronModule):
                     else:
                         with torch.no_grad():
                             w_3d_nk = torch.stack(weights, dim=0)
+                # IMPORTANT: Pass ``weights`` as a Python tuple (never a bare nn.Parameter) and
+                # ensure ``w_3d_nk`` is detached so PyTorch autograd never attaches AccumulateGrad
+                # (which would invoke DDP overlap_grad_reduce post-hook with param.grad=None).
                 return _TorchGroupedMMFusedMainGrad.apply(
                     x,
-                    w_3d_nk,
+                    w_3d_nk.detach(),
                     gmm_offs,
-                    weights[0],
+                    weights,
                     main_grads,
                     forward_contig_slab,
                     ddp_owner,
