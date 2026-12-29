@@ -207,10 +207,18 @@ class TopKRouter(Router):
         if self.config.moe_enable_routing_replay:
             self.router_replay = RouterReplay()
 
-        # Optional deterministic routing skew benchmark knob (0.0 = disabled; applies identically
-        # to baselines and XEP for controlled Base MaxVio -> Speedup Roofline evaluation).
+        # Optional deterministic routing skew & extreme stress benchmark knobs (default disabled;
+        # applies identically to baselines and XEP for Roofline & boundary testing):
+        #   - XEP_ROUTER_SKEW_STRENGTH: bias amplitude (in logit std units)
+        #   - XEP_ROUTER_SKEW_SHIFT_INTERVAL: rotate hot GPU(s) every K iters (0 = static)
+        #   - XEP_ROUTER_STRESS_MODE: "" (rank skew) | "single_expert_hotspot" | "zero_rank"
         self._xep_skew_strength = float(os.environ.get("XEP_ROUTER_SKEW_STRENGTH", "0.0") or "0.0")
+        self._xep_skew_shift_interval = int(
+            os.environ.get("XEP_ROUTER_SKEW_SHIFT_INTERVAL", "0") or "0"
+        )
+        self._xep_stress_mode = os.environ.get("XEP_ROUTER_STRESS_MODE", "").strip().lower()
         self._xep_skew_bias_cache = None
+        self._xep_skew_cached_phase = -1
 
     def _maintain_float32_expert_bias(self):
         """
@@ -661,9 +669,18 @@ class TopKRouter(Router):
         if self.config.moe_router_force_load_balancing:
             # Apply force load balancing with random logits for benchmark
             logits = apply_random_logits(logits)
-        elif self._xep_skew_strength > 0.0:
+        elif self._xep_skew_strength > 0.0 or self._xep_stress_mode == "zero_rank":
+            phase = 0
+            if self._xep_skew_shift_interval > 0:
+                try:
+                    from megatron.training.global_vars import get_args
+
+                    phase = int(getattr(get_args(), "curr_iteration", 0)) // self._xep_skew_shift_interval
+                except Exception:
+                    phase = 0
             if (
                 self._xep_skew_bias_cache is None
+                or self._xep_skew_cached_phase != phase
                 or self._xep_skew_bias_cache.device != logits.device
                 or self._xep_skew_bias_cache.dtype != logits.dtype
             ):
@@ -671,19 +688,32 @@ class TopKRouter(Router):
                 num_e = int(self.config.num_moe_experts)
                 base_e = max(1, num_e // ep)
                 layer_idx = max(1, int(self.layer_number or 1))
-                hot_g = (layer_idx * 3 + 1) % ep
-                warm_g = (layer_idx * 5 + 2) % ep
-                if ep > 1 and warm_g == hot_g:
-                    warm_g = (hot_g + 1) % ep
                 bias = torch.zeros(num_e, dtype=logits.dtype, device=logits.device)
-                bias[hot_g * base_e : min(num_e, (hot_g + 1) * base_e)] = self._xep_skew_strength
-                if ep > 1:
-                    bias[warm_g * base_e : min(num_e, (warm_g + 1) * base_e)] = (
-                        0.5 * self._xep_skew_strength
+                if self._xep_stress_mode == "single_expert_hotspot":
+                    e_hot = (layer_idx * 7 + phase) % num_e
+                    bias[e_hot] = self._xep_skew_strength
+                elif self._xep_stress_mode == "zero_rank":
+                    dead_g = (layer_idx + phase) % ep
+                    bias[dead_g * base_e : min(num_e, (dead_g + 1) * base_e)] = -1.0e4
+                else:
+                    hot_g = (layer_idx * 3 + 1 + phase) % ep
+                    warm_g = (layer_idx * 5 + 2 + phase) % ep
+                    if ep > 1 and warm_g == hot_g:
+                        warm_g = (hot_g + 1) % ep
+                    bias[hot_g * base_e : min(num_e, (hot_g + 1) * base_e)] = (
+                        self._xep_skew_strength
                     )
+                    if ep > 1:
+                        bias[warm_g * base_e : min(num_e, (warm_g + 1) * base_e)] = (
+                            0.5 * self._xep_skew_strength
+                        )
                 self._xep_skew_bias_cache = bias
-            scale = logits.detach().float().std().clamp_min(1e-3).to(dtype=logits.dtype)
-            logits = logits + self._xep_skew_bias_cache * scale
+                self._xep_skew_cached_phase = phase
+            if self._xep_stress_mode == "zero_rank":
+                logits = logits + self._xep_skew_bias_cache
+            else:
+                scale = logits.detach().float().std().clamp_min(1e-3).to(dtype=logits.dtype)
+                logits = logits + self._xep_skew_bias_cache * scale
 
         probs, routing_map = self.routing(logits, padding_mask=padding_mask)
 

@@ -619,6 +619,43 @@ class _TorchGroupedMMFusedMainGrad(torch.autograd.Function):
         return dx, None, None, None, None, None, None, None, None, None
 
 
+class _TorchGroupedMMFusedEmpty(torch.autograd.Function):
+    """Zero-token rank safeguard for ``XEP_USE_TORCH_GROUPED_MM=1``.
+
+    When extreme routing skew leaves a rank with 0 routed tokens on a microbatch, returns
+    an empty ``(0, out_features)`` tensor in forward while cleanly releasing cached step
+    weights and firing DDP/XEP ``register_grads_ready_batch`` in backward (no crash, no hang).
+    """
+
+    @staticmethod
+    def forward(ctx, x, out_features, fc1_meta, fc2_meta, owner_mlp):
+        ctx.in_features = x.shape[-1]
+        ctx.fc1_meta = fc1_meta
+        ctx.fc2_meta = fc2_meta
+        ctx.owner_mlp = owner_mlp
+        return x.new_empty((0, out_features))
+
+    @staticmethod
+    def backward(ctx, dy):
+        for meta, wcache_attr in (
+            (ctx.fc2_meta, "_gmm_fc2_wcache"),
+            (ctx.fc1_meta, "_gmm_fc1_wcache"),
+        ):
+            if meta is None:
+                continue
+            ddp_owner, bg_groups = meta[4], meta[5]
+            if (
+                bg_groups
+                and all(getattr(bg, "is_last_microbatch", False) for bg, _ in bg_groups)
+            ):
+                setattr(ctx.owner_mlp, wcache_attr, None)
+            if ddp_owner is not None and ddp_owner.ddp_config.overlap_grad_reduce:
+                if not is_graph_capturing():
+                    for bg, bg_params in bg_groups:
+                        bg.register_grads_ready_batch(bg_params, ddp_owner.force_all_reduce)
+        return dy.new_empty((0, ctx.in_features)), None, None, None, None
+
+
 class TEGroupedMLP(MegatronModule):
     """An efficient implementation of the Experts layer using TE's GroupedLinear.
 
@@ -889,6 +926,41 @@ class TEGroupedMLP(MegatronModule):
         Return:
             output (torch.Tensor): The output of the local experts.
         """
+        if (
+            self._use_torch_grouped_mm
+            and hasattr(torch, "_grouped_mm")
+            and not self.config.add_bias_linear
+            and not self.config.fp8
+            and not self.config.fp4
+            and not self.config.delay_wgrad_compute
+            and self.tp_group.size() == 1
+            and not self.offload_expert_fc1
+            and not self.offload_moe_act
+            and permuted_local_hidden_states.is_cuda
+            and permuted_local_hidden_states.ndim == 2
+            and permuted_local_hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and permuted_local_hidden_states.shape[0] == 0
+            and hasattr(self.linear_fc1, "weight0")
+            and hasattr(self.linear_fc2, "weight0")
+        ):
+            out_features = (
+                self.config.hidden_size
+                if self.config.moe_latent_size is None
+                else self.config.moe_latent_size
+            )
+            if torch.is_grad_enabled() and permuted_local_hidden_states.requires_grad:
+                fc1_meta = self._resolve_torch_gmm_meta(self.linear_fc1, "_gmm_fc1_cache")
+                fc2_meta = self._resolve_torch_gmm_meta(self.linear_fc2, "_gmm_fc2_cache")
+                empty_out = _TorchGroupedMMFusedEmpty.apply(
+                    permuted_local_hidden_states,
+                    out_features,
+                    fc1_meta,
+                    fc2_meta,
+                    self,
+                )
+                return empty_out, None
+            return permuted_local_hidden_states.new_empty((0, out_features)), None
+
         use_torch_gmm = (
             self._use_torch_grouped_mm
             and hasattr(torch, "_grouped_mm")
