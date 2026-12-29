@@ -2258,6 +2258,10 @@ def save_checkpoint_and_time(
     one_logger_utils.track_e2e_metrics()
     if should_disable_forward_pre_hook(args):
         force_param_sync(model)
+    if getattr(args, "enable_xep", False):
+        from xep.megatron_adapter import finish_pending_weight_push
+
+        finish_pending_weight_push()
 
     global num_checkpoints_memory_reported, MAX_NUM_CHECKPOINTS_MEMORY_REPORTED
     should_report_memory = num_checkpoints_memory_reported < MAX_NUM_CHECKPOINTS_MEMORY_REPORTED
@@ -3270,6 +3274,10 @@ def evaluate_and_print_results(
 ):
     """Helper function to evaluate and dump results on screen."""
     args = get_args()
+    if getattr(args, "enable_xep", False):
+        from xep.megatron_adapter import finish_pending_weight_push
+
+        finish_pending_weight_push()
     if write_to_tensorboard:
         writer = get_tensorboard_writer()
     else:

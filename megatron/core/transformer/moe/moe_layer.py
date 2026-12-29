@@ -450,6 +450,14 @@ class MoELayer(BaseMoELayer):
                     hidden_states, probs = intermediate_tensors
 
                 dispatched_input, probs = self.dispatch(hidden_states, probs)
+                if getattr(self, "xep_ctx", None) is not None:
+                    from xep.megatron_adapter import (
+                        _PENDING_WEIGHT_PUSHES,
+                        finish_pending_weight_push,
+                    )
+
+                    if _PENDING_WEIGHT_PUSHES:
+                        finish_pending_weight_push()
                 if prof is not None:
                     dispatched_input = prof.mark_bwd_end(
                         dispatched_input, "moe_experts_bwd", category="moe_grouped_gemm"
