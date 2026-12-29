@@ -620,25 +620,30 @@ class _TorchGroupedMMFusedMainGrad(torch.autograd.Function):
 
 
 class _TorchGroupedMMUltraEP(torch.autograd.Function):
-    """Fused grouped GEMM over ``[M masters; R dynamic UltraEP replicas]``.
+    """Zero-master-copy two-call split grouped GEMM for official UltraEP.
 
-    Forward assembles ``[master_w_3d_nk; local_replica_weight_buffer]`` freshly and
-    does NOT retain the combined weight tensor across layers (since UltraEP reuses the
-    replica buffer across layers). Backward re-assembles after ``RestoreReplicaWeights``
-    has refreshed ``local_replica_weight_buffer``, accumulates master wgrads into DDP
-    FP32 ``main_grad``, writes replica wgrads into ``local_replica_grad_buffer``, and
-    defers DDP ``register_grads_ready_batch`` until ``JoinGradReduce`` finishes async
-    NVLink ``grad_reduce``.
+    Splits ``x`` along the CPU-known ``split_m = sum(tokens_per_expert[:M])`` boundary:
+      - Master tokens ``x[:split_m]`` run ``torch._grouped_mm`` directly against cached
+        ``master_w_3d_nk`` (ZERO weight copy, ZERO allocation).
+      - Replica tokens ``x[split_m:]`` (ONLY when ``total_r > 0``) copy ONLY the ``R``
+        strided replica rows into a cross-layer pre-allocated contiguous ``[R, N, K]``
+        scratch buffer and run ``torch._grouped_mm``.
+      - When ``total_r == 0`` (e.g., low skew or layers with no replicas routed locally),
+        skips replica copy, replica GEMM, and replica grad write completely (0 ms overhead).
     """
 
     @staticmethod
     def forward(
         ctx,
         x,
-        gmm_offs,
+        offs_m,
+        offs_r,
+        split_m,
+        total_r,
         master_w_3d_nk,
         replica_w_buf_2d,
         replica_g_buf_2d,
+        is_fc1,
         weights,
         main_grads,
         forward_contig_slab,
@@ -650,18 +655,34 @@ class _TorchGroupedMMUltraEP(torch.autograd.Function):
     ):
         if not x.is_contiguous():
             x = x.contiguous()
-        m_cnt, n_dim, k_dim = master_w_3d_nk.shape
+        _, n_dim, k_dim = master_w_3d_nk.shape
         r_cnt = replica_w_buf_2d.shape[0]
-        replica_w_3d = replica_w_buf_2d.as_strided(
-            (r_cnt, n_dim, k_dim),
-            (replica_w_buf_2d.stride(0), k_dim, 1),
-            replica_w_buf_2d.storage_offset(),
-        )
-        w_3d_nk = torch.cat((master_w_3d_nk, replica_w_3d), dim=0)
-        y = torch._grouped_mm(x, w_3d_nk.transpose(-1, -2), offs=gmm_offs)
-        ctx.save_for_backward(x, gmm_offs, master_w_3d_nk)
+
+        if total_r == 0:
+            y = torch._grouped_mm(x, master_w_3d_nk.transpose(-1, -2), offs=offs_m)
+        else:
+            replica_w_3d = replica_w_buf_2d.as_strided(
+                (r_cnt, n_dim, k_dim),
+                (replica_w_buf_2d.stride(0), k_dim, 1),
+                replica_w_buf_2d.storage_offset(),
+            )
+            rep_scratch = ultraep_ctx.get_replica_scratch_buffer(
+                is_fc1, r_cnt, n_dim, k_dim, master_w_3d_nk.dtype, master_w_3d_nk.device
+            )
+            rep_scratch.copy_(replica_w_3d)
+            if split_m == 0:
+                y = torch._grouped_mm(x, rep_scratch.transpose(-1, -2), offs=offs_r)
+            else:
+                y_m = torch._grouped_mm(x[:split_m], master_w_3d_nk.transpose(-1, -2), offs=offs_m)
+                y_r = torch._grouped_mm(x[split_m:], rep_scratch.transpose(-1, -2), offs=offs_r)
+                y = torch.cat((y_m, y_r), dim=0)
+
+        ctx.save_for_backward(x, offs_m, offs_r, master_w_3d_nk)
+        ctx.split_m = split_m
+        ctx.total_r = total_r
         ctx.replica_w_buf_2d = replica_w_buf_2d
         ctx.replica_g_buf_2d = replica_g_buf_2d
+        ctx.is_fc1 = is_fc1
         ctx.first_mb_flag_param = weights[0]
         ctx.main_grads = main_grads
         ctx.forward_contig_slab = forward_contig_slab
@@ -674,45 +695,67 @@ class _TorchGroupedMMUltraEP(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dy):
-        x, gmm_offs, master_w_3d_nk = ctx.saved_tensors
+        x, offs_m, offs_r, master_w_3d_nk = ctx.saved_tensors
         if not dy.is_contiguous():
             dy = dy.contiguous()
-        m_cnt, n_dim, k_dim = master_w_3d_nk.shape
+        split_m = ctx.split_m
+        total_r = ctx.total_r
+        _, n_dim, k_dim = master_w_3d_nk.shape
         r_cnt = ctx.replica_w_buf_2d.shape[0]
-        replica_w_3d = ctx.replica_w_buf_2d.as_strided(
-            (r_cnt, n_dim, k_dim),
-            (ctx.replica_w_buf_2d.stride(0), k_dim, 1),
-            ctx.replica_w_buf_2d.storage_offset(),
-        )
-        w_3d_nk = torch.cat((master_w_3d_nk, replica_w_3d), dim=0)
-        dx = torch._grouped_mm(dy, w_3d_nk, offs=gmm_offs)
-        dw_nk = torch._grouped_mm(dy.transpose(0, 1), x, offs=gmm_offs)
 
-        dw_master = dw_nk[:m_cnt]
-        dw_replica = dw_nk[m_cnt:]
+        if split_m > 0:
+            x_m = x if total_r == 0 else x[:split_m]
+            dy_m = dy if total_r == 0 else dy[:split_m]
+            dx_m = torch._grouped_mm(dy_m, master_w_3d_nk, offs=offs_m)
+            dw_master = torch._grouped_mm(dy_m.transpose(0, 1), x_m, offs=offs_m)
 
-        # Always add_ into master main_grad (safe even if an earlier microbatch had 0 tokens
-        # on this rank while remote replicas still reduced grads into master main_grad).
-        if ctx.forward_contig_slab is not None:
-            ctx.forward_contig_slab.add_(dw_master)
-        elif hasattr(torch, "_foreach_add_"):
-            try:
-                torch._foreach_add_(ctx.main_grads, list(dw_master.unbind(0)))
-            except RuntimeError:
+            # Always add_ into master main_grad (safe even if an earlier microbatch had 0
+            # local master tokens while remote replicas still reduced grads into main_grad).
+            if ctx.forward_contig_slab is not None:
+                ctx.forward_contig_slab.add_(dw_master)
+            elif hasattr(torch, "_foreach_add_"):
+                try:
+                    torch._foreach_add_(ctx.main_grads, list(dw_master.unbind(0)))
+                except RuntimeError:
+                    for mg, g in zip(ctx.main_grads, dw_master.unbind(0)):
+                        mg.add_(g)
+            else:
                 for mg, g in zip(ctx.main_grads, dw_master.unbind(0)):
                     mg.add_(g)
+            ctx.first_mb_flag_param.grad_added_to_main_grad = True
         else:
-            for mg, g in zip(ctx.main_grads, dw_master.unbind(0)):
-                mg.add_(g)
-        ctx.first_mb_flag_param.grad_added_to_main_grad = True
+            dx_m = None
 
-        # Write replica wgrads (BF16 -> FP32) into UltraEP symmetric replica grad buffer.
-        replica_g_3d = ctx.replica_g_buf_2d.as_strided(
-            (r_cnt, n_dim, k_dim),
-            (ctx.replica_g_buf_2d.stride(0), k_dim, 1),
-            ctx.replica_g_buf_2d.storage_offset(),
-        )
-        replica_g_3d.copy_(dw_replica)
+        if total_r > 0:
+            x_r = x if split_m == 0 else x[split_m:]
+            dy_r = dy if split_m == 0 else dy[split_m:]
+            replica_w_3d = ctx.replica_w_buf_2d.as_strided(
+                (r_cnt, n_dim, k_dim),
+                (ctx.replica_w_buf_2d.stride(0), k_dim, 1),
+                ctx.replica_w_buf_2d.storage_offset(),
+            )
+            rep_scratch = ctx.ultraep_ctx.get_replica_scratch_buffer(
+                ctx.is_fc1, r_cnt, n_dim, k_dim, master_w_3d_nk.dtype, master_w_3d_nk.device
+            )
+            rep_scratch.copy_(replica_w_3d)
+            dx_r = torch._grouped_mm(dy_r, rep_scratch, offs=offs_r)
+            dw_replica = torch._grouped_mm(dy_r.transpose(0, 1), x_r, offs=offs_r)
+
+            replica_g_3d = ctx.replica_g_buf_2d.as_strided(
+                (r_cnt, n_dim, k_dim),
+                (ctx.replica_g_buf_2d.stride(0), k_dim, 1),
+                ctx.replica_g_buf_2d.storage_offset(),
+            )
+            replica_g_3d.copy_(dw_replica)
+        else:
+            dx_r = None
+
+        if dx_m is not None and dx_r is not None:
+            dx = torch.cat((dx_m, dx_r), dim=0)
+        elif dx_m is not None:
+            dx = dx_m
+        else:
+            dx = dx_r
 
         if (
             ctx.wcache_owner is not None
@@ -728,6 +771,10 @@ class _TorchGroupedMMUltraEP(torch.autograd.Function):
 
         return (
             dx,
+            None,
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -1008,7 +1055,15 @@ class TEGroupedMLP(MegatronModule):
         return torch._grouped_mm(x, w_3d, offs=gmm_offs)
 
     def _run_torch_grouped_mm_ultraep(
-        self, linear_mod, cache_attr: str, is_fc1: bool, x: torch.Tensor, gmm_offs: torch.Tensor
+        self,
+        linear_mod,
+        cache_attr: str,
+        is_fc1: bool,
+        x: torch.Tensor,
+        offs_m: torch.Tensor,
+        offs_r: torch.Tensor,
+        split_m: int,
+        total_r: int,
     ):
         for _hook in linear_mod._forward_pre_hooks.values():
             _hook(linear_mod, ())
@@ -1053,10 +1108,14 @@ class TEGroupedMLP(MegatronModule):
                         master_w_3d_nk = torch.stack(weights, dim=0)
             return _TorchGroupedMMUltraEP.apply(
                 x,
-                gmm_offs,
+                offs_m,
+                offs_r,
+                split_m,
+                total_r,
                 master_w_3d_nk.detach(),
                 replica_w_buf_2d,
                 replica_g_buf_2d,
+                is_fc1,
                 weights,
                 main_grads,
                 forward_contig_slab,
@@ -1066,9 +1125,13 @@ class TEGroupedMLP(MegatronModule):
                 wcache_attr,
                 ultraep_ctx,
             )
-        # Eval / no-grad forward path: still combine M masters + R replicas
+        # Eval / no-grad forward path: same zero-master-copy split
+        if not x.is_contiguous():
+            x = x.contiguous()
         master_weights = [getattr(linear_mod, f"weight{i}") for i in range(self.num_local_experts)]
         master_w_3d_nk = torch.stack(master_weights, dim=0)
+        if total_r == 0:
+            return torch._grouped_mm(x, master_w_3d_nk.transpose(-1, -2), offs=offs_m)
         _, n_dim, k_dim = master_w_3d_nk.shape
         r_cnt = replica_w_buf_2d.shape[0]
         replica_w_3d = replica_w_buf_2d.as_strided(
@@ -1076,10 +1139,15 @@ class TEGroupedMLP(MegatronModule):
             (replica_w_buf_2d.stride(0), k_dim, 1),
             replica_w_buf_2d.storage_offset(),
         )
-        w_3d = torch.cat((master_w_3d_nk, replica_w_3d), dim=0).transpose(-1, -2)
-        if not x.is_contiguous():
-            x = x.contiguous()
-        return torch._grouped_mm(x, w_3d, offs=gmm_offs)
+        rep_scratch = ultraep_ctx.get_replica_scratch_buffer(
+            is_fc1, r_cnt, n_dim, k_dim, master_w_3d_nk.dtype, master_w_3d_nk.device
+        )
+        rep_scratch.copy_(replica_w_3d)
+        if split_m == 0:
+            return torch._grouped_mm(x, rep_scratch.transpose(-1, -2), offs=offs_r)
+        y_m = torch._grouped_mm(x[:split_m], master_w_3d_nk.transpose(-1, -2), offs=offs_m)
+        y_r = torch._grouped_mm(x[split_m:], rep_scratch.transpose(-1, -2), offs=offs_r)
+        return torch.cat((y_m, y_r), dim=0)
 
     @staticmethod
     def _apply_bias(intermediate_parallel, bias_parallel, tokens_per_expert, permuted_probs):
@@ -1161,8 +1229,28 @@ class TEGroupedMLP(MegatronModule):
                 "(ETP=1, no linear bias, no FP8/FP4)."
             )
         gmm_offs = None
+        ultraep_split = None
         if use_torch_gmm:
-            if isinstance(tokens_per_expert, torch.Tensor) and tokens_per_expert.is_cuda:
+            if ultraep_on:
+                # DeepEP returns tokens_per_expert on CPU; split [M masters | R replicas] with zero GPU sync.
+                m_cnt = self.num_local_experts
+                if isinstance(tokens_per_expert, torch.Tensor):
+                    tpe_cpu = (
+                        tokens_per_expert.to(dtype=torch.int32, device="cpu")
+                        if tokens_per_expert.is_cuda
+                        else tokens_per_expert.to(dtype=torch.int32)
+                    )
+                else:
+                    tpe_cpu = torch.tensor(tokens_per_expert, dtype=torch.int32)
+                c_m = tpe_cpu[:m_cnt]
+                c_r = tpe_cpu[m_cnt:]
+                split_m = int(c_m.sum().item())
+                total_r = int(c_r.sum().item())
+                dev = permuted_local_hidden_states.device
+                offs_m = c_m.cumsum(0, dtype=torch.int32).to(device=dev, non_blocking=True)
+                offs_r = c_r.cumsum(0, dtype=torch.int32).to(device=dev, non_blocking=True)
+                ultraep_split = (offs_m, offs_r, split_m, total_r)
+            elif isinstance(tokens_per_expert, torch.Tensor) and tokens_per_expert.is_cuda:
                 gmm_offs = tokens_per_expert.to(dtype=torch.int32).cumsum(0, dtype=torch.int32)
             elif isinstance(tokens_per_expert, torch.Tensor):
                 gmm_offs = (
@@ -1202,8 +1290,16 @@ class TEGroupedMLP(MegatronModule):
 
         if use_torch_gmm:
             if ultraep_on:
+                offs_m, offs_r, split_m, total_r = ultraep_split
                 fc1_output = self._run_torch_grouped_mm_ultraep(
-                    self.linear_fc1, "_gmm_fc1_cache", True, permuted_local_hidden_states, gmm_offs
+                    self.linear_fc1,
+                    "_gmm_fc1_cache",
+                    True,
+                    permuted_local_hidden_states,
+                    offs_m,
+                    offs_r,
+                    split_m,
+                    total_r,
                 )
             else:
                 fc1_output = self._run_torch_grouped_mm(
@@ -1294,8 +1390,16 @@ class TEGroupedMLP(MegatronModule):
 
         if use_torch_gmm:
             if ultraep_on:
+                offs_m, offs_r, split_m, total_r = ultraep_split
                 output = self._run_torch_grouped_mm_ultraep(
-                    self.linear_fc2, "_gmm_fc2_cache", False, bias_act_output, gmm_offs
+                    self.linear_fc2,
+                    "_gmm_fc2_cache",
+                    False,
+                    bias_act_output,
+                    offs_m,
+                    offs_r,
+                    split_m,
+                    total_r,
                 )
             else:
                 output = self._run_torch_grouped_mm(
