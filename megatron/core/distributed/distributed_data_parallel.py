@@ -287,6 +287,8 @@ class DistributedDataParallel(_BaseDataParallel):
                 gradient_scaling_factor = 1.0 / data_parallel_world_size
                 expert_gradient_scaling_factor = 1.0 / data_parallel_world_size
 
+        self._xep_weight_epoch = 0
+
         # Allocate the param+grad buffers for dense params' grads.
         self.buffers, self.bucket_groups = _allocate_buffers_for_parameters(
             dense_params, self.intra_dp_cp_group, gradient_scaling_factor=gradient_scaling_factor
@@ -553,6 +555,7 @@ class DistributedDataParallel(_BaseDataParallel):
         Zeros out all grad buffers. Needs to be called at the beginning of each
         training iteration.
         """
+        self._xep_weight_epoch = getattr(self, '_xep_weight_epoch', 0) + 1
         if getattr(self.config, 'cuda_graph_impl', 'none') != 'transformer_engine':
             # Don't reset grad_added_to_main_grad when CUDA Graph is used.
             # Because in CUDA Graph it no longer has the opportunity to set it back

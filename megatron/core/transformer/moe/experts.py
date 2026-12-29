@@ -511,6 +511,24 @@ class GroupedMLP(MegatronModule):
         pass
 
 
+_XEP_ADAPTER_MOD = None
+
+
+def _get_xep_weight_push_epoch() -> int:
+    global _XEP_ADAPTER_MOD
+    if _XEP_ADAPTER_MOD is None:
+        try:
+            import xep.megatron_adapter as _mod
+
+            _XEP_ADAPTER_MOD = _mod
+        except ImportError:
+            _XEP_ADAPTER_MOD = False
+            return 0
+    if _XEP_ADAPTER_MOD is False:
+        return 0
+    return int(getattr(_XEP_ADAPTER_MOD, "_XEP_WEIGHT_PUSH_EPOCH", 0))
+
+
 class _TorchGroupedMMFusedMainGrad(torch.autograd.Function):
     """Single-kernel Blackwell ``torch._grouped_mm`` with fused FP32 ``main_grad`` accumulation.
 
@@ -524,25 +542,29 @@ class _TorchGroupedMMFusedMainGrad(torch.autograd.Function):
     def forward(
         ctx,
         x,
+        w_3d_nk,
         gmm_offs,
-        weights,
+        first_mb_flag_param,
         main_grads,
         forward_contig_slab,
         ddp_owner,
         bg_groups,
+        wcache_owner,
+        wcache_attr,
     ):
-        w_3d_nk = torch.stack(weights, dim=0)
         # Preserve exact tensor identity when already contiguous so selective moe_act
         # CheckpointWithoutOutput can discard & restore x's underlying storage in place.
         if not x.is_contiguous():
             x = x.contiguous()
         y = torch._grouped_mm(x, w_3d_nk.transpose(-1, -2), offs=gmm_offs)
         ctx.save_for_backward(x, w_3d_nk, gmm_offs)
-        ctx.first_mb_flag_param = weights[0]
+        ctx.first_mb_flag_param = first_mb_flag_param
         ctx.main_grads = main_grads
         ctx.forward_contig_slab = forward_contig_slab
         ctx.ddp_owner = ddp_owner
         ctx.bg_groups = bg_groups
+        ctx.wcache_owner = wcache_owner
+        ctx.wcache_attr = wcache_attr
         return y
 
     @staticmethod
@@ -581,12 +603,20 @@ class _TorchGroupedMMFusedMainGrad(torch.autograd.Function):
                     mg.add_(g)
         if use_copy:
             w0.grad_added_to_main_grad = True
+        # Release per-step cached w_3d_nk once the final microbatch finishes backward so zero
+        # extra weight buffer stays resident during optimizer.step().
+        if (
+            ctx.wcache_owner is not None
+            and ctx.bg_groups
+            and all(getattr(bg, "is_last_microbatch", False) for bg, _ in ctx.bg_groups)
+        ):
+            setattr(ctx.wcache_owner, ctx.wcache_attr, None)
         ddp_owner = ctx.ddp_owner
         if ddp_owner is not None and ddp_owner.ddp_config.overlap_grad_reduce:
             if not is_graph_capturing():
                 for bg, bg_params in ctx.bg_groups:
                     bg.register_grads_ready_batch(bg_params, ddp_owner.force_all_reduce)
-        return dx, None, None, None, None, None, None
+        return dx, None, None, None, None, None, None, None, None, None
 
 
 class TEGroupedMLP(MegatronModule):
@@ -690,6 +720,8 @@ class TEGroupedMLP(MegatronModule):
         ).strip().lower() in ("1", "true", "yes", "on")
         self._gmm_fc1_cache = None
         self._gmm_fc2_cache = None
+        self._gmm_fc1_wcache = None
+        self._gmm_fc2_wcache = None
 
     def _resolve_torch_gmm_meta(self, linear_mod, cache_attr: str):
         """Resolve & cache DDP ``main_grad`` and bucket-group metadata for fused grouped GEMM."""
@@ -701,7 +733,7 @@ class TEGroupedMLP(MegatronModule):
         if mg0 is None:
             return None
         ddp_owner = getattr(w0, "_xep_ddp_owner", None)
-        cache_key = (id(mg0), id(ddp_owner))
+        cache_key = (id(mg0), id(ddp_owner), w0.data_ptr())
         cached = getattr(self, cache_attr, None)
         if cached is not None and cached[0] == cache_key:
             meta = cached[1]
@@ -712,8 +744,25 @@ class TEGroupedMLP(MegatronModule):
             if any(mg is None for mg in main_grads):
                 return None
 
+            weights_contig_slab = None
+            num_e = len(weights)
+            if num_e > 1 and all(w.is_contiguous() for w in weights):
+                w_step_bytes = w0.numel() * w0.element_size()
+                w_base_ptr = w0.data_ptr()
+                w_base_stor = w0.untyped_storage().data_ptr()
+                if all(
+                    w.untyped_storage().data_ptr() == w_base_stor
+                    and w.data_ptr() == w_base_ptr + i * w_step_bytes
+                    for i, w in enumerate(weights)
+                ):
+                    with torch.no_grad():
+                        weights_contig_slab = w0.detach().new_empty(0).set_(
+                            w0.untyped_storage(),
+                            w0.storage_offset(),
+                            (num_e, *w0.shape),
+                        )
+
             forward_contig_slab = None
-            num_e = len(main_grads)
             if num_e > 1 and all(mg.is_contiguous() for mg in main_grads):
                 step_bytes = mg0.numel() * mg0.element_size()
                 base_ptr = mg0.data_ptr()
@@ -745,7 +794,7 @@ class TEGroupedMLP(MegatronModule):
                     by_bg[bid][1].append(w)
                 bg_groups = tuple((by_bg[bid][0], by_bg[bid][1]) for bid in order)
 
-            meta = (weights, main_grads, forward_contig_slab, ddp_owner, bg_groups)
+            meta = (weights, weights_contig_slab, main_grads, forward_contig_slab, ddp_owner, bg_groups)
             setattr(self, cache_attr, (cache_key, meta))
 
         if any(getattr(w, "zero_out_wgrad", False) for w in meta[0]):
@@ -758,15 +807,39 @@ class TEGroupedMLP(MegatronModule):
         if torch.is_grad_enabled() and x.requires_grad:
             meta = self._resolve_torch_gmm_meta(linear_mod, cache_attr)
             if meta is not None:
-                weights, main_grads, forward_contig_slab, ddp_owner, bg_groups = meta
+                weights, weights_contig_slab, main_grads, forward_contig_slab, ddp_owner, bg_groups = meta
+                wcache_attr = (
+                    "_gmm_fc1_wcache" if cache_attr == "_gmm_fc1_cache" else "_gmm_fc2_wcache"
+                )
+                wcache_owner = None
+                if weights_contig_slab is not None:
+                    w_3d_nk = weights_contig_slab
+                else:
+                    ddp_epoch = getattr(ddp_owner, "_xep_weight_epoch", 0) if ddp_owner is not None else 0
+                    if ddp_epoch > 0 and not is_graph_capturing():
+                        wkey = (ddp_epoch, _get_xep_weight_push_epoch(), weights[0].data_ptr())
+                        cached_w = getattr(self, wcache_attr, None)
+                        if cached_w is not None and cached_w[0] == wkey:
+                            w_3d_nk = cached_w[1]
+                        else:
+                            with torch.no_grad():
+                                w_3d_nk = torch.stack(weights, dim=0)
+                            setattr(self, wcache_attr, (wkey, w_3d_nk))
+                        wcache_owner = self
+                    else:
+                        with torch.no_grad():
+                            w_3d_nk = torch.stack(weights, dim=0)
                 return _TorchGroupedMMFusedMainGrad.apply(
                     x,
+                    w_3d_nk,
                     gmm_offs,
-                    weights,
+                    weights[0],
                     main_grads,
                     forward_contig_slab,
                     ddp_owner,
                     bg_groups,
+                    wcache_owner,
+                    wcache_attr,
                 )
         w_3d = torch.stack(
             [getattr(linear_mod, f"weight{i}") for i in range(self.num_local_experts)],

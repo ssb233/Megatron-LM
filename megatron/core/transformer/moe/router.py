@@ -1,6 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from abc import ABC, abstractmethod
+import os
 from typing import Optional, Union
 
 import torch
@@ -205,6 +206,11 @@ class TopKRouter(Router):
         self.router_replay = None
         if self.config.moe_enable_routing_replay:
             self.router_replay = RouterReplay()
+
+        # Optional deterministic routing skew benchmark knob (0.0 = disabled; applies identically
+        # to baselines and XEP for controlled Base MaxVio -> Speedup Roofline evaluation).
+        self._xep_skew_strength = float(os.environ.get("XEP_ROUTER_SKEW_STRENGTH", "0.0") or "0.0")
+        self._xep_skew_bias_cache = None
 
     def _maintain_float32_expert_bias(self):
         """
@@ -655,6 +661,29 @@ class TopKRouter(Router):
         if self.config.moe_router_force_load_balancing:
             # Apply force load balancing with random logits for benchmark
             logits = apply_random_logits(logits)
+        elif self._xep_skew_strength > 0.0:
+            if (
+                self._xep_skew_bias_cache is None
+                or self._xep_skew_bias_cache.device != logits.device
+                or self._xep_skew_bias_cache.dtype != logits.dtype
+            ):
+                ep = max(1, int(self.config.expert_model_parallel_size))
+                num_e = int(self.config.num_moe_experts)
+                base_e = max(1, num_e // ep)
+                layer_idx = max(1, int(self.layer_number or 1))
+                hot_g = (layer_idx * 3 + 1) % ep
+                warm_g = (layer_idx * 5 + 2) % ep
+                if ep > 1 and warm_g == hot_g:
+                    warm_g = (hot_g + 1) % ep
+                bias = torch.zeros(num_e, dtype=logits.dtype, device=logits.device)
+                bias[hot_g * base_e : min(num_e, (hot_g + 1) * base_e)] = self._xep_skew_strength
+                if ep > 1:
+                    bias[warm_g * base_e : min(num_e, (warm_g + 1) * base_e)] = (
+                        0.5 * self._xep_skew_strength
+                    )
+                self._xep_skew_bias_cache = bias
+            scale = logits.detach().float().std().clamp_min(1e-3).to(dtype=logits.dtype)
+            logits = logits + self._xep_skew_bias_cache * scale
 
         probs, routing_map = self.routing(logits, padding_mask=padding_mask)
 
