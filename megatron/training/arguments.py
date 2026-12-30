@@ -1033,16 +1033,20 @@ def validate_args(args, defaults={}):
     if args.expert_model_parallel_size  > 1:
         assert args.num_experts is not None, "num_experts must be non None to use expert model parallelism"
         if getattr(args, 'enable_xep', False):
-            assert args.expert_model_parallel_size % 2 == 0, \
-                "XEP requires an even expert_model_parallel_size >= 2."
-            xep_topo = getattr(args, 'xep_topology', 'bipartite_stride')
-            divisor = args.expert_model_parallel_size if xep_topo == 'partial_shadow' else (args.expert_model_parallel_size // 2)
-            assert args.num_experts % divisor == 0, \
-                f"XEP topology '{xep_topo}' requires num_experts ({args.num_experts}) divisible by {divisor}."
-            assert args.moe_token_dispatcher_type == 'flex' and args.moe_flex_dispatcher_backend == 'deepep', \
-                "XEP Stage 2 MVP requires --moe-token-dispatcher-type=flex --moe-flex-dispatcher-backend=deepep."
-            assert args.expert_tensor_parallel_size == 1, \
-                "XEP requires --expert-tensor-parallel-size=1."
+            xep_topo = getattr(args, 'xep_topology', 'partial_shadow')
+            assert xep_topo == 'partial_shadow', (
+                f"X-EP Single-EP core supports --xep-topology=partial_shadow, got {xep_topo!r}."
+            )
+            assert args.num_experts % args.expert_model_parallel_size == 0, (
+                f"X-EP requires num_experts ({args.num_experts}) divisible by "
+                f"expert_model_parallel_size ({args.expert_model_parallel_size})."
+            )
+            assert args.moe_token_dispatcher_type == 'flex' and args.moe_flex_dispatcher_backend == 'deepep', (
+                "X-EP requires --moe-token-dispatcher-type=flex --moe-flex-dispatcher-backend=deepep."
+            )
+            assert args.expert_tensor_parallel_size == 1, (
+                "X-EP requires --expert-tensor-parallel-size=1."
+            )
             if getattr(args, 'xep_pairwise_zero1', False):
                 assert args.num_experts >= args.expert_model_parallel_size, \
                     "--xep-pairwise-zero1 requires num_experts >= expert_model_parallel_size " \

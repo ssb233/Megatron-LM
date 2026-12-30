@@ -727,22 +727,22 @@ class TransformerConfig(ModelParallelConfig):
     16 SMs can generally achieve good bandwidth."""
 
     ##################
-    # XEP (Cross-EP / B2-split)
+    # X-EP (Single-EP (1+rho)x static redundant experts)
     ##################
     enable_xep: bool = False
-    """Enable XEP static expander replication + online fractional token flow."""
+    """Enable X-EP Single-EP (1+rho)x static redundant experts + online token flow."""
 
-    xep_topology: str = "bipartite_stride"
-    """Static replica graph topology for XEP."""
+    xep_topology: str = "partial_shadow"
+    """Static replica graph topology for X-EP (Single-EP partial_shadow)."""
 
     xep_degree: Optional[int] = None
-    """Cross-group degree cap d for bounded_degree / rail_aligned topologies."""
+    """Optional peer degree cap d for the Single-EP shadow expander graph."""
 
     xep_gpus_per_node: int = 8
-    """GPUs per node for rail_aligned placement and hierarchical dispatch."""
+    """GPUs per NVLink domain for rail-aware placement and hierarchical dispatch."""
 
-    xep_shadow_ratio: float = 1.0
-    """Extra replica budget rho in [0, 1] for partial_shadow topology."""
+    xep_shadow_ratio: float = 0.25
+    """Extra shadow replica budget rho in [0.0, 1.0] (0.25 = +25% shadow slots)."""
 
     xep_layer_adaptive: bool = False
     """Allocate per-layer shadow budgets following the empirical U-curve."""
@@ -763,25 +763,25 @@ class TransformerConfig(ModelParallelConfig):
     """Token-ID remap kernel: 'warp_agg' (exact) or 'zero_atomic' (hash)."""
 
     xep_pairwise_zero1: bool = False
-    """Enable odd/even slot Pairwise ZeRO-1 (1x Adam state, 0.5x wgrad comm)."""
+    """Enable Primary-Owner 1x Adam ZeRO-1 (1x Adam state, unidirectional wgrad sync)."""
 
     xep_grad_sync_overlap: bool = False
-    """Overlap pairwise wgrad sync with backward hooks."""
+    """Overlap shadow->owner wgrad sync asynchronously with backward pass."""
 
     xep_hierarchical_comm: bool = False
-    """Enable dual-stream intragroup NVLink + intergroup RDMA dispatch."""
+    """Enable dual-stream intranode NVLink + internode RDMA dispatch."""
 
     xep_notify_dispatch_fusion: bool = False
-    """Piggyback local_c[E] metadata inside DeepEP notify_dispatch."""
+    """Use DeepEP GPU-native Buffer.all_gather_counts instead of NCCL AllGather."""
 
     xep_profile_routing: bool = False
-    """Record per-layer XEP MaxVio and cross-group traffic statistics."""
+    """Record per-layer X-EP MaxVio and shadow-traffic statistics."""
 
     xep_profile_breakdown: bool = False
     """Enable 6-part XEPStepProfiler timing breakdown."""
 
     xep_nvtx: bool = False
-    """Emit NVTX ranges around XEP control plane and profiler stages."""
+    """Emit NVTX ranges around X-EP control plane and profiler stages."""
 
     ##################
     # Context Parallel
